@@ -28,6 +28,22 @@ extern service Desk {
     fn covered() -> i32 = "ot_covered"
     fn recall_music() -> i32 = "ot_recall_music"
     fn remember_music(on: i32) = "ot_remember_music"
+    fn tray_fd() -> i32 = "ot_tray_fd"
+    fn tray_next() -> i32 = "ot_tray_next"
+    fn tray_say(line: [u8]) = "ot_tray_say"
+    fn dock(on: i32) = "ot_dock"
+}
+
+fn show(mut s: overtone.app.State, on: bool) needs { Desk } {
+    Desk.dock(if on { 1 } else { 0 })
+    s.act(.Show(on))
+}
+
+/// Does what was picked in the menu bar. True means quit.
+fn tray(mut s: overtone.app.State) -> bool needs { Desk } {
+    loop {
+        match Desk.tray_next() { 0 => return false, 1 => show(mut s, true), _ => return true }
+    }
 }
 
 /// Uploads whatever changed in the picture. The upload is seen from the next frame on.
@@ -64,14 +80,18 @@ pub fn run(move s: overtone.app.State, fd: i32) -> u8 needs { ui.WindowHost, ove
     r.font(overtone.view.FACE_LARGE, "OpenMonoKinky-Light")
     let stage = overtone.figure.Stage.new()
     let tapped = false
+    let picked = Desk.tray_fd()
+    let said = ""
     while r.next(
         mut s,
         |s, mut sh| {
             sh.window_with(ui.app.MAIN, "Overtone", ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size.new(480.0, 820.0), min: .Some(ui.app.Size.new(440.0, 520.0)) }
+                kind: .Standard { initial_size: ui.app.Size.new(480.0, 820.0), min: .Some(ui.app.Size.new(440.0, 520.0)), close: .Ask, visible: s.shown }
             })
+            sh.on_close(.Show(false))
             sh.on_change { info => .Focus(info.focused) }
             sh.fd(fd, .Wake)
+            sh.fd(picked, .Tray)
             if s.moving() { sh.every("frame", std.time.millis(s.pace()), .Frame) }
             if !s.outbox.is_empty() { sh.every("pump", std.time.millis(60), .Pump) }
             if s.unsent { sh.every("settle", std.time.millis(250), .Settle) }
@@ -81,10 +101,12 @@ pub fn run(move s: overtone.app.State, fd: i32) -> u8 needs { ui.WindowHost, ove
             if s.link is .Ready && !s.covered && !(s.device.worn is .None) { sh.every("worn", std.time.millis(if s.asks > 0 { 250 } else { 2000 }), .PollWorn) }
         },
         |_, s, mut v| overtone.view.draw(s, mut v),
-        |mut s, move msg, mut _cmds| {
+        |mut s, move msg, mut cmds| {
             match msg {
                 .Wake => wake(mut s)
                 .Pump => pump(mut s)
+                .Show(on) => show(mut s, on)
+                .Tray => if tray(mut s) { cmds.quit() }
                 .Frame => {
                     s.covered = Desk.covered() != 0
                     if s.listening() { hear(mut s) }
@@ -99,6 +121,11 @@ pub fn run(move s: overtone.app.State, fd: i32) -> u8 needs { ui.WindowHost, ove
         },
     ) {
         paint(mut r, mut s, mut stage)
+        let line = s.line()
+        if line != said {
+            Desk.tray_say(std.bytes.of_str(line).view_of())
+            said = move line
+        }
         if s.listening() != tapped || s.retry {
             tapped = s.listening()
             s.retry = false

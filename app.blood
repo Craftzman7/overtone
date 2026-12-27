@@ -59,6 +59,10 @@ pub enum Msg {
     Join(u64)
     /// Time to look whether that has happened.
     Look
+    /// Opens the window, or hides it and leaves the menu bar icon.
+    Show(bool)
+    /// Something was picked in the menu bar.
+    Tray
 }
 
 pub struct State {
@@ -86,6 +90,8 @@ pub struct State {
     pub focused: bool = true
     /// The system asks for less motion: the picture jumps to its new state and stays still.
     pub still: bool = false
+    /// The window is open. Closing it only hides it.
+    pub shown: bool = true
     /// No part of the window can be seen, so nothing is drawn.
     pub covered: bool = false
     /// The user wants the wave to follow what this Mac is playing. `overtone.main` remembers it between runs.
@@ -141,8 +147,15 @@ fn flavour(d: overtone.protocol.Device) -> [i64; 3] {
 /// A gain in dB as a swing of the wave.
 fn share(gain: i64) -> f32 { 0.42 + gain.to_f32() * 0.095 }
 
-/// Whether to be listening now.
-pub fn State.listening(s: State) -> bool { s.music && s.link is .Ready }
+/// The line in the menu bar.
+pub fn State.line(s: State) -> str {
+    if !(s.link is .Ready) { return "Not connected" }
+    let .Some(level) = s.device.battery else { return s.name.clone() }
+    "${s.name}, ${level}%${if s.device.charging { ", charging" } else { "" }}"
+}
+
+/// Whether to be listening now. Never with the window closed.
+pub fn State.listening(s: State) -> bool { s.shown && s.music && s.link is .Ready }
 
 /// How far one part of the wave swings: the EQ alone, or what is playing with the EQ on top.
 fn swing(s: State, level: f32, gain: i64) -> f32 {
@@ -175,7 +188,7 @@ fn aim(s: State) -> overtone.figure.Look {
 }
 
 /// Whether the picture needs frames: always while listening or in front, else until it settles.
-pub fn State.moving(s: State) -> bool { s.listening() || (s.focused && !s.still) || s.look != aim(s) }
+pub fn State.moving(s: State) -> bool { s.shown && (s.listening() || (s.focused && !s.still) || s.look != aim(s)) }
 
 /// Milliseconds between frames: quick while something is changing, the wave follows a sound or the
 /// headphones are apart, slow while only the field drifts, slower still when nobody can see it.
@@ -473,6 +486,12 @@ pub fn State.act(mut s: State, msg: Msg) {
             if s.asks > 0 { s.asks -= 1 }
             s.queue(overtone.protocol.GET_WORN, [])
         }
-        .Wake | .Pump | .Frame | .Focus(_) | .Grab | .Turn { .. } => {}
+        .Show(on) => {
+            s.shown = on
+            s.covered = !on
+            // Never leave them ringing with no window to stop them from.
+            if !on && s.ring is .Ringing { s.act(.Find(.Quiet)) }
+        }
+        .Tray | .Wake | .Pump | .Frame | .Focus(_) | .Grab | .Turn { .. } => {}
     }
 }

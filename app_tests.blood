@@ -352,3 +352,28 @@ test "coming apart starts gently and finishes" {
     for _ in 0..40u64 { s.tick() }
     assert s.look.loose == 0.0
 }
+
+test "closing the window stops the picture, the listening and the ringing" {
+    let s = State { link: .Ready, music: true }
+    s.device.worn = .Some(true)
+    s.act(.Find(.Ringing))
+    s.outbox.clear()
+    assert s.listening() && s.moving()
+    s.act(.Show(false))
+    assert !s.listening() && !s.moving() && s.covered
+    assert s.ring is .Quiet
+    assert queued(s, 0) == overtone.protocol.SET_RING
+    s.act(.Show(true))
+    assert s.listening() && s.moving() && !s.covered
+}
+
+test "the menu bar says which headphones and how full" {
+    let s = State { name: "Headphones" }
+    assert s.line() == "Not connected"
+    s.link = .Ready
+    assert s.line() == "Headphones"
+    s.device.battery = .Some(64)
+    assert s.line() == "Headphones, 64%"
+    s.device.charging = true
+    assert s.line() == "Headphones, 64%, charging"
+}

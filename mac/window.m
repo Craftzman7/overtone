@@ -2,8 +2,9 @@
 #include "window.h"
 
 int32_t ot_covered(void) {
+    // The menu bar icon is a window too, without a title bar.
     for (NSWindow *w in NSApp.windows)
-        if (w.occlusionState & NSWindowOcclusionStateVisible) return 0;
+        if (w.styleMask & NSWindowStyleMaskTitled && w.occlusionState & NSWindowOcclusionStateVisible) return 0;
     return 1;
 }
 

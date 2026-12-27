@@ -11,7 +11,7 @@ Package {
     ffi: Ffi {
         symbols: ["ot_*"]
         macos: Link {
-            c_sources: ["mac/link.m", "mac/tap.m", "mac/window.m"]
+            c_sources: ["mac/link.m", "mac/tap.m", "mac/tray.m", "mac/window.m"]
             include_dirs: ["mac"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["Foundation", "CoreBluetooth", "CoreAudio", "AppKit"]

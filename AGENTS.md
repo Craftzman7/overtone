@@ -32,6 +32,12 @@ Quit the running app before rebuilding it: `osascript -e 'tell application id "l
 - `4028` lists paired devices with their Bluetooth addresses and names. Keep real ones out of tests, commits and screenshots.
 - Only the Headphone (1) Pro, firmware 1.0.1.64, has been tried. Say so when you add something for another model.
 
+## The window and the menu bar
+
+- Closing the window only hides it (`State.shown`). Hidden means no frames, no listening and no ringing.
+- The `ui` library reports Cmd+Q and log out as a window close. `mac/tray.m` takes those over so they really quit; without that, Overtone would hold up a log out.
+- The menu bar icon counts as a window in `NSApp.windows`. `ot_covered` skips it, or the app would never think it is covered.
+
 ## Drawing
 
 - One `ui` canvas takes at most 256 strokes and 128 triangles and silently drops the rest. Split a larger drawing over several canvases, as the EQ graph does.
