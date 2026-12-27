@@ -1,0 +1,42 @@
+/// The Bluetooth link: `mac/link.m` moves the bytes, this file names its states.
+namespace overtone.link
+
+pub extern service Bt {
+    fn start() -> i32 = "ot_start"
+    fn state() -> i32 = "ot_state"
+    fn drain() = "ot_drain"
+    fn next(mut buf: [u8]) -> u64 = "ot_next"
+    fn name(mut buf: [u8]) -> u64 = "ot_name"
+    fn send(bytes: [u8]) -> i32 = "ot_send"
+}
+
+@derive(Copy, Eq)
+pub enum Link { Searching, BluetoothOff, Denied, Connecting, Ready }
+
+pub fn state() -> Link needs { Bt } {
+    match Bt.state() {
+        1 => .BluetoothOff
+        2 => .Denied
+        3 => .Connecting
+        4 => .Ready
+        _ => .Searching
+    }
+}
+
+pub fn name() -> str needs { Bt } {
+    let buf = Vec.filled<u8>(248, 0)
+    let n = Bt.name(mut buf)
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// The oldest unread notification, or `.None` when all have been read.
+pub fn next() -> Option<overtone.protocol.Frame> needs { Bt } {
+    let buf = Vec.filled<u8>(512, 0)
+    loop {
+        let n = Bt.next(mut buf)
+        if n == 0 { return .None }
+        if overtone.protocol.decode(buf.view_of()[0..n]) is .Some(_) {
+            return overtone.protocol.decode(buf.view_of()[0..n])
+        }
+    }
+}

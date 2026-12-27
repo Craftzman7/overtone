@@ -1,0 +1,354 @@
+namespace overtone.app
+
+fn ready() -> State {
+    let s = State { link: .Ready }
+    s.connected("Test headphones")
+    s.outbox.clear()
+    s.device.apply(overtone.protocol.Frame { command: 0x401E, payload: [1, 2, 0] })
+    s.device.apply(overtone.protocol.Frame { command: 0x401F, payload: [0] })
+    s.device.apply(overtone.protocol.Frame { command: 0x404C, payload: [1] })
+    s
+}
+
+/// The command and payload of queued frame `i`.
+fn sent(s: State, i: u64) -> overtone.protocol.Frame {
+    overtone.protocol.decode(s.outbox[i].view_of()) ?? overtone.protocol.Frame { command: 0, payload: [] }
+}
+
+fn page() -> ui.Id { ui.key("root").child("main") }
+
+fn click(mut s: State, id: ui.Id) {
+    let w = ui.Scene.open<Msg>(256, 440.0, 1400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overtone.view.draw)
+    w.input_with(mut s, .Activate { id }, overtone.view.draw) { mut s, move msg, move cmds =>
+        s.act(msg)
+        move cmds
+    }
+}
+
+test "clicking LET IN switches to transparency" {
+    let s = ready()
+    click(mut s, page().child("noise").child("body").child("mode").child("items").child("LET IN"))
+    assert s.device.noise == .Some(overtone.protocol.NOISE_TRANSPARENT)
+    let f = sent(s, 0)
+    assert f.command == overtone.protocol.SET_NOISE
+    assert f.payload == [1, 7, 0]
+    assert sent(s, 1).command == overtone.protocol.GET_NOISE
+}
+
+test "a preset turns the advanced profile off first" {
+    let s = ready()
+    s.act(.Eq(3))
+    assert !s.device.advanced
+    assert sent(s, 0).command == overtone.protocol.SET_ADVANCED
+    assert sent(s, 0).payload == [0, 0]
+    assert sent(s, 1).command == overtone.protocol.SET_EQ
+    assert sent(s, 1).payload == [3, 0]
+}
+
+test "finding asks before it makes a sound" {
+    let s = ready()
+    click(mut s, page().child("more").child("tabs").child("items").child("FIND"))
+    assert s.page is .Find
+    let find = page().child("more").child("FIND")
+    click(mut s, find.child("PLAY A SOUND"))
+    assert s.ring is .Confirm
+    assert s.outbox.is_empty()
+    click(mut s, find.child("answer").child("stamp-PLAY IT NOW").child("PLAY IT NOW"))
+    assert s.ring is .Ringing
+    assert sent(s, 0).payload == [overtone.protocol.UNIT, 1]
+    click(mut s, find.child("stamp-STOP THE SOUND").child("STOP THE SOUND"))
+    // The stop replaces a start that has not gone out yet.
+    assert s.outbox.len() == 1
+    assert sent(s, 0).payload == [overtone.protocol.UNIT, 0]
+}
+
+test "nothing is queued while disconnected" {
+    let s = State {}
+    s.act(.Noise(5))
+    assert s.outbox.is_empty()
+}
+
+test "leaving the find page cancels an unconfirmed sound" {
+    let s = ready()
+    s.act(.Open(.Find))
+    s.act(.Find(.Confirm))
+    s.act(.Open(.Spatial))
+    assert s.ring is .Quiet
+    assert s.outbox.is_empty()
+}
+
+test "a drag sends only its last value, and stale reports do not undo it" {
+    let s = ready()
+    for gain in 1..=5i64 { s.act(.Band { slot: 0, gain }) }
+    assert s.outbox.len() == 2
+    let old = overtone.protocol.band_payload([1, 0, 0])
+    s.receive(overtone.protocol.Frame { command: 0x4044, payload: old.clone() })
+    assert s.device.bands[0] == 5
+    s.outbox.clear()
+    s.receive(overtone.protocol.Frame { command: 0x4044, payload: move old })
+    assert s.device.bands[0] == 1
+}
+
+test "changes to two buttons are both kept" {
+    let s = ready()
+    s.act(.Assign(overtone.protocol.Button { control: 10, gesture: 1, action: 1 }))
+    s.act(.Assign(overtone.protocol.Button { control: 10, gesture: 7, action: 1 }))
+    assert sent(s, 0).command == overtone.protocol.SET_BUTTON
+    assert sent(s, 0).payload == [1, 6, 10, 1, 1]
+    assert s.outbox.len() == 3
+}
+
+test "dragging along a band sets its gain" {
+    let s = ready()
+    s.device.advanced = false
+    s.device.eq = .Some(overtone.protocol.EQ_CUSTOM)
+    let w = ui.Scene.open<Msg>(256, 480.0, 1400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overtone.view.draw)
+    let id = page().child("more").child("SOUND").child("bands").child("mid").child("slider").child("mid")
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let y = r.y + r.h * 0.5
+    w.input_with(mut s, .Down { x: r.x + r.w * 0.5, y }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    w.input_with(mut s, .Move { x: r.x + r.w * 0.75, y }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    assert s.device.bands == [0, 3, 0]
+}
+
+test "the picture comes to rest behind other windows" {
+    let s = ready()
+    s.act(.Focus(false))
+    assert s.moving()
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert !s.moving()
+    s.act(.Focus(true))
+    assert s.moving()
+    s.still = true
+    assert !s.moving()
+}
+
+test "the Pro is not offered the spatial audio it ignores" {
+    let s = State { link: .Ready }
+    s.connected("Nothing Headphone (1) Pro")
+    for i in 0..s.outbox.len() { assert sent(s, i).command != overtone.protocol.GET_SPATIAL }
+    s.connected("Nothing Headphone (1)")
+    let asked = false
+    for i in 0..s.outbox.len() { if sent(s, i).command == overtone.protocol.GET_SPATIAL { asked = true } }
+    assert asked
+}
+
+test "the headphones turn to the control being changed, the short way round" {
+    let s = ready()
+    s.device.buttons = [overtone.protocol.Button { control: 0x01, gesture: 7, action: 1 }]
+    s.act(.Open(.Buttons))
+    s.act(.Edit(0))
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert s.look.part is .Roller
+    // 2.25, give or take whole turns.
+    assert std.f32.abs(std.f32.sin(s.look.yaw) - std.f32.sin(2.25)) < 0.001 && std.f32.cos(s.look.yaw) < 0.0
+    // Spun three times by hand, then another page: at most half a turn back.
+    s.act(.Grab)
+    s.act(.Turn { yaw: 18850, tilt: 0 })
+    for _ in 0..200u64 { s.act(.Frame) }
+    let from = s.look.yaw
+    s.act(.Open(.Find))
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert std.f32.abs(s.look.yaw - from) < 3.2
+    assert s.look.part is .None
+}
+
+fn tone(hertz: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(1600)
+    for i in 0..1600u64 { out.push(0.5 * std.f32.sin(6.2831855 * hertz * i.to_f32() / 48000.0)) }
+    out
+}
+
+test "the wave follows the music only when asked to, even behind other windows" {
+    let s = ready()
+    assert !s.listening()
+    click(mut s, page().child("more").child("SOUND").child("music"))
+    assert s.listening()
+    s.act(.Focus(false))
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert s.moving()
+    assert s.look.wave == 1.0 && s.look.bass < 0.1
+    s.ear.hear(tone(60.0).view_of(), 48000.0)
+    s.act(.Frame)
+    assert s.look.bass > 0.3 && s.look.bass > s.look.treble * 2.0
+    s.act(.Music(false))
+    assert !s.listening()
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert !s.moving()
+    assert s.look.bass == share(0)
+}
+
+test "listening waits for the headphones, and starts afresh on return until something is heard" {
+    let s = ready()
+    s.act(.Music(true))
+    s.act(.Focus(true))
+    assert s.retry
+    s.retry = false
+    s.ear.hear(tone(60.0).view_of(), 48000.0)
+    s.act(.Focus(true))
+    assert !s.retry
+    s.link = .Searching
+    assert !s.listening()
+}
+
+test "frames come only as often as they are needed" {
+    let s = ready()
+    s.act(.Music(true))
+    for _ in 0..200u64 { s.act(.Frame) }
+    assert s.pace() == 80
+    s.ear.hear(tone(60.0).view_of(), 48000.0)
+    s.act(.Frame)
+    assert s.pace() == 33
+    s.covered = true
+    assert s.pace() == 250
+}
+
+test "the headphones can be dragged by the wave in front of them" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(256, 480.0, 1400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overtone.view.draw)
+    let from = s.yaw
+    w.input_with(mut s, .Down { x: 240.0, y: 180.0 }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    w.input_with(mut s, .Move { x: 300.0, y: 180.0 }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    assert s.yaw != from
+}
+
+test "a remembered switch starts listening once the headphones connect, and survives a reconnect" {
+    let s = State { music: true }
+    assert !s.listening()
+    s.link = .Ready
+    s.connected("Test headphones")
+    assert s.listening()
+    s.link = .Searching
+    assert !s.listening()
+    s.link = .Ready
+    s.connected("Test headphones")
+    assert s.listening()
+}
+
+/// Editing the advanced profile: two main bands and one on the second driver.
+fn editing() -> State {
+    let s = ready()
+    s.device.filters = [
+        overtone.eq.Filter { hertz: 100.0 }
+        overtone.eq.Filter { hertz: 1000.0 }
+        overtone.eq.Filter { hertz: 8000.0, second: true }
+    ]
+    click(mut s, page().child("more").child("SOUND").child("tune").child("EDIT"))
+    s
+}
+
+fn tuner() -> ui.Id { ui.key("root").child("tuner") }
+
+test "dragging a square on the curve moves that band, and one message carries it" {
+    let s = editing()
+    assert s.tuning
+    let w = ui.Scene.open<Msg>(256, 480.0, 1400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, overtone.view.draw)
+    let .Some(r) = w.rect_of(tuner().child("picture").child("graph").child("points")) else { assert false; return }
+    // 1 kHz sits at 56.6% of the way across; aim a little off it, then go up and right.
+    let (x, y) = (r.x + r.w * 0.57, r.y + r.h * 0.52)
+    w.input_with(mut s, .Down { x, y }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    for i in 1..=5u64 {
+        w.input_with(mut s, .Move { x: x + i.to_f32() * 10.0, y: y - i.to_f32() * 12.0 }, overtone.view.draw) { mut s, move m, move c => s.act(m); move c }
+    }
+    assert s.band == 1
+    assert s.device.filters[1].hertz > 1500.0 && s.device.filters[1].gain > 2.0
+    assert s.device.filters[0] == overtone.eq.Filter { hertz: 100.0 }
+    assert s.outbox.is_empty() && s.unsent
+    // An answer from before the drag does not pull the square back.
+    let held = s.device.filters[1]
+    s.receive(overtone.protocol.Frame { command: 0x404D, payload: overtone.protocol.filter_payload(s.before.view_of(), false) })
+    assert s.device.filters[1] == held
+    s.act(.Settle)
+    assert !s.unsent
+    assert sent(s, 0).command == overtone.protocol.SET_FILTERS
+    assert sent(s, 1).command == overtone.protocol.SET_SECOND_FILTERS
+    assert s.outbox.len() == 5
+    s.act(.Settle)
+    assert s.outbox.len() == 5
+}
+
+test "bands can be added, removed and put back" {
+    let s = editing()
+    click(mut s, tuner().child("edit").child("ADD A BAND"))
+    assert s.device.filters.len() == 4 && s.device.filters[s.band].hertz > 1000.0
+    click(mut s, tuner().child("edit").child("REMOVE BAND 3"))
+    click(mut s, tuner().child("edit").child("REMOVE BAND 1"))
+    assert overtone.eq.count(s.device.filters.view_of(), false) == 1
+    // The last band of a set stays.
+    s.act(.DropBand)
+    assert overtone.eq.count(s.device.filters.view_of(), false) == 1
+    click(mut s, tuner().child("edit").child("UNDO ALL"))
+    assert s.device.filters == s.before && s.unsent
+    click(mut s, tuner().child("set").child("items").child("SECOND DRIVER"))
+    assert s.side && s.band == 2
+    s.act(.Hertz(100.0))
+    assert s.device.filters[2].hertz == 5000.0
+    click(mut s, tuner().child("top").child("stamp-DONE").child("DONE"))
+    assert !s.tuning
+}
+
+test "connecting a device waits for it, and gives up in the end" {
+    let s = ready()
+    s.device.dual = .Some(true)
+    s.device.peers = [
+        overtone.protocol.Peer { id: [1, 2, 3, 4, 5, 6], name: "Phone" }
+        overtone.protocol.Peer { id: [9, 9, 9, 9, 9, 9], name: "Mac", here: true, on: true }
+    ]
+    s.act(.Open(.Devices))
+    s.outbox.clear()
+    click(mut s, page().child("more").child("DEVICES").index(0).child("act").child("CONNECT"))
+    assert sent(s, 0).command == overtone.protocol.SET_PEER
+    assert sent(s, 0).payload == [1, 1, 2, 3, 4, 5, 6]
+    assert s.joining is .Some(_)
+    s.receive(overtone.protocol.Frame { command: 0xE00E, payload: [1, 1, 2, 3, 4, 5, 6, 0] })
+    assert s.joining is .None && s.device.peers[0].on
+    // This Mac cannot cut itself off.
+    s.act(.Join(1))
+    assert s.joining is .None
+    s.act(.Join(0))
+    for _ in 0..7u64 { s.act(.Look) }
+    assert s.joining is .None && s.missed == .Some([1, 2, 3, 4, 5, 6])
+}
+
+test "taking them off loosens the picture and stops the wave" {
+    let s = State { link: .Ready }
+    s.device.eq = .Some(0)
+    assert aim(s).wave == 1.0 && aim(s).loose == 0.0
+    s.device.worn = .Some(false)
+    assert aim(s).wave == 0.0 && aim(s).loose == 1.0
+    s.device.worn = .Some(true)
+    assert aim(s).loose == 0.0
+}
+
+test "a hint from the headphones asks whether they are worn" {
+    let s = State { link: .Ready }
+    s.receive(overtone.protocol.Frame { command: 0x6003, payload: [1, 5, 0] })
+    assert s.outbox.len() == 1
+    assert queued(s, 0) == overtone.protocol.GET_WORN
+    // Asked again quickly for a while, then back to the slow round.
+    assert s.asks == 8
+    for _ in 0..9u64 { s.act(.PollWorn) }
+    assert s.asks == 0 && s.outbox.len() == 1
+}
+
+test "coming apart starts gently and finishes" {
+    let s = State { link: .Ready }
+    s.device.worn = .Some(false)
+    s.tick()
+    assert s.look.loose > 0.0 && s.look.loose < 0.01
+    for _ in 0..40u64 { s.tick() }
+    assert s.look.loose == 1.0
+    // The dots keep drifting, so the picture keeps its full rate.
+    assert s.pace() == 33
+    s.device.worn = .Some(true)
+    for _ in 0..40u64 { s.tick() }
+    assert s.look.loose == 0.0
+}

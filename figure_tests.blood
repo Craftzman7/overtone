@@ -1,0 +1,96 @@
+namespace overtone.figure
+
+fn reds(s: Stage) -> u64 {
+    let n: u64 = 0
+    for c in s.body { if c > RED && c < SHADOW { n += 1 } }
+    n
+}
+
+/// Dots showing in a patch of the field just left of the headband.
+fn lit(s: Stage) -> u64 {
+    let n: u64 = 0
+    for row in 60..75u64 { for col in 52..60u64 { if s.shown[row * COLS + col] != 0 { n += 1 } } }
+    n
+}
+
+test "the headband lights up in proportion to the battery" {
+    let s = Stage.new()
+    let look = Look { yaw: 0.0, awake: 1.0 }
+    assert s.paint(look).picture
+    assert reds(s) == 0
+    let _ = s.paint(Look { charge: 0.5, ..look })
+    let half = reds(s)
+    let _ = s.paint(Look { charge: 1.0, ..look })
+    assert half > 200
+    assert reds(s) > half * 19 / 10 && reds(s) < half * 21 / 10
+    assert s.paint(Look { charge: 1.0, ..look }) == Fresh {}
+}
+
+test "noise cancelling silences the field around the headphones" {
+    let s = Stage.new()
+    let look = Look { yaw: 0.0, awake: 1.0 }
+    let _ = s.paint(Look { open: 1.0, ..look })
+    assert lit(s) > 5
+    let _ = s.paint(Look { quiet: 1.0, ..look })
+    assert lit(s) == 0
+}
+
+test "a chosen control lights up on the side it is on" {
+    let s = Stage.new()
+    let behind = Look { yaw: 2.25, awake: 1.0 }
+    let _ = s.paint(behind)
+    let plain = reds(s)
+    let _ = s.paint(Look { part: .Roller, ..behind })
+    assert reds(s) > plain
+    // From the front, the headphones hide their own roller.
+    let _ = s.paint(Look { part: .Roller, yaw: 0.0, ..behind })
+    assert reds(s) == 0
+}
+
+test "the wave runs between the ears and not through them" {
+    let s = Stage.new()
+    let look = Look { yaw: 0.3, awake: 1.0 }
+    let _ = s.paint(look)
+    assert s.paint(Look { wave: 1.0, ..look }) == Fresh { wave: true }
+    let drawn: u64 = 0
+    for row in 0..ROWS {
+        for col in 0..WAVE_COLS {
+            if s.shown_wave[row * WAVE_COLS + col] == 0 { continue }
+            assert s.body[row * COLS + WAVE_LEFT + col] == 0
+            drawn += 1
+        }
+    }
+    assert drawn > 20
+    // Taken away again, it leaves nothing behind.
+    assert s.paint(look).wave
+    for i in 0..s.wave.len() / 4 { assert s.wave[i * 4 + 3] == 0 }
+}
+
+test "taken off, the headphones come apart, and put on they are whole again" {
+    let s = Stage.new()
+    let look = Look { yaw: 0.3, awake: 1.0, charge: 1.0 }
+    let _ = s.paint(look)
+    let whole = s.shown.clone()
+    let _ = s.paint(Look { loose: 1.0, t: 1.0, ..look })
+    let strays: u64 = 0
+    for at in 0..COLS * ROWS { if s.body[at] == 0 && s.shown[at] > RED && s.shown[at] < SHADOW { strays += 1 } }
+    assert strays > 100
+    let _ = s.paint(look)
+    assert s.shown == whole
+}
+
+test "the field drifts at its own slower pace" {
+    let s = Stage.new()
+    let look = Look { yaw: 0.3, awake: 1.0, open: 1.0, wave: 1.0 }
+    let _ = s.paint(look)
+    assert s.paint(Look { t: 0.033, ..look }) == Fresh { wave: true }
+    assert s.paint(Look { t: 0.066, ..look }) == Fresh { wave: true }
+    assert s.paint(Look { t: 0.1, ..look }) == Fresh { picture: true, wave: true }
+}
+
+test "the wave fits its image however the headphones are turned" {
+    for i in 0..64u64 {
+        let swing = swings(Look { yaw: i.to_f32() * 0.1, tilt: 1.2, t: 1.0, wave: 1.0, bass: 1.5 })
+        for col in 0..WAVE_LEFT { assert swing[col].by == 0.0 && swing[COLS - 1 - col].by == 0.0 }
+    }
+}

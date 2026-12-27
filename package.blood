@@ -1,0 +1,20 @@
+/// Overtone: an unofficial desktop companion for Nothing headphones.
+Package {
+    name: "overtone"
+    version: "0.1.0"
+    entry: "overtone.main"
+    deps: [
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["ot_*"]
+        macos: Link {
+            c_sources: ["mac/link.m", "mac/tap.m", "mac/window.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "CoreBluetooth", "CoreAudio", "AppKit"]
+        }
+    }
+}

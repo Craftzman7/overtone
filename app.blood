@@ -1,0 +1,478 @@
+/// What the app knows, and what each message does to it. No drawing and no Bluetooth calls.
+namespace overtone.app
+
+@derive(Copy, Eq)
+pub enum Ring { Quiet, Confirm, Ringing }
+
+@derive(Copy, Eq)
+pub enum Page { Equaliser, Spatial, Buttons, Devices, Behaviour, Find }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Open(Page)
+    /// Shows or hides the choices for the button at this index.
+    Edit(u64)
+    /// Time to move the picture on.
+    Frame
+    /// The window came to the front, or left it.
+    Focus(bool)
+    /// Takes hold of the headphones, to turn them.
+    Grab
+    /// How far they are turned and tipped since then, in thousandths of a radian.
+    Turn { yaw: i64, tilt: i64 }
+    /// The Bluetooth pipe has news.
+    Wake
+    /// Time to send the next queued frame.
+    Pump
+    PollBattery
+    PollWorn
+    Noise(u8)
+    Eq(u8)
+    Advanced
+    Band { slot: u64, gain: i64 }
+    Spatial(u8)
+    Wear(bool)
+    LowLag(bool)
+    Dual(bool)
+    Assign(overtone.protocol.Button)
+    Find(Ring)
+    /// Lets the wave follow what this Mac is playing.
+    Music(bool)
+    /// Opens or closes the EQ editor.
+    Tune(bool)
+    /// Edits the main set, or the second driver's.
+    Side(bool)
+    /// Chooses the band to change, by its place in the device's list.
+    Pick(u64)
+    /// Changes the chosen band.
+    Place { hertz: f32, gain: f32 }
+    Gain(f32)
+    Hertz(f32)
+    Width(f32)
+    AddBand
+    DropBand
+    /// Puts the profile back as it was when the editor opened.
+    Undo
+    /// Time to send the edits made since the last time.
+    Settle
+    /// Connects or disconnects the paired device at this index.
+    Join(u64)
+    /// Time to look whether that has happened.
+    Look
+}
+
+pub struct State {
+    pub link: overtone.link.Link = .Searching
+    pub name: str = ""
+    pub device: overtone.protocol.Device = overtone.protocol.Device {}
+    pub ring: Ring = .Quiet
+    pub page: Page = .Equaliser
+    pub editing: Option<u64> = .None
+    /// The EQ editor: whether it is open, which set and band it shows, and what it started from.
+    pub tuning: bool = false
+    pub side: bool = false
+    pub band: u64 = 0
+    pub before: Vec<overtone.eq.Filter> = []
+    /// Edits not sent yet. They go out a few times a second, not with every movement of a drag.
+    pub unsent: bool = false
+    /// The paired device being connected or disconnected, and the last one that could not be.
+    pub joining: Option<[u8; 6]> = .None
+    pub missed: Option<[u8; 6]> = .None
+    join_to: bool = false
+    looks: u64 = 0
+    /// Frames waiting to go out, oldest first. The firmware drops requests sent back to back.
+    pub outbox: Vec<Vec<u8>> = []
+    pub look: overtone.figure.Look = overtone.figure.Look {}
+    pub focused: bool = true
+    /// The system asks for less motion: the picture jumps to its new state and stays still.
+    pub still: bool = false
+    /// No part of the window can be seen, so nothing is drawn.
+    pub covered: bool = false
+    /// The user wants the wave to follow what this Mac is playing. `overtone.main` remembers it between runs.
+    pub music: bool = false
+    pub ear: overtone.ears.Ear = overtone.ears.Ear {}
+    /// Time to start listening afresh: permission only counts for a tap made after it was given.
+    pub retry: bool = false
+    /// Where the headphones are turning to.
+    yaw: f32 = 0.42
+    tilt: f32 = 0.2
+    /// How far the picture is through coming apart. It moves evenly; `look.loose` starts and stops gently.
+    apart: f32 = 0.0
+    /// Quick questions left about being worn, after a hint that it changed.
+    pub asks: u64 = 0
+    held: [f32; 2] = [0.0, 0.0]
+    seq: u8 = 0
+}
+
+/// Turns the headphones to show what the open page is about.
+fn State.pose(mut s: State) {
+    let (yaw, tilt): (f32, f32) = match s.page {
+        .Equaliser => (0.42, 0.2)
+        .Spatial => (0.0, 0.5)
+        .Buttons => match picked(s) { .Roller => (2.25, 0.25), .Button => (1.15, 0.15), .None => (1.75, 0.2) }
+        .Devices => (-0.45, 0.15)
+        .Behaviour => (0.95, 0.2)
+        .Find => (-0.7, 0.3)
+    }
+    // The short way round, from wherever they were left.
+    let round: f32 = 6.2831855
+    s.yaw = yaw + round * std.f32.round((s.look.yaw - yaw) / round)
+    s.tilt = tilt
+}
+
+/// The control whose choices are showing.
+fn picked(s: State) -> overtone.figure.Part {
+    let .Some(i) = s.editing else { return .None }
+    if !(s.page is .Buttons) || i >= s.device.buttons.len() { return .None }
+    match s.device.buttons[i].control { 0x01 => .Roller, 0x0A => .Button, _ => .None }
+}
+
+/// Rough bass, mid and treble for each preset, only to draw a wave with. Not the headphones' own numbers.
+fn flavour(d: overtone.protocol.Device) -> [i64; 3] {
+    if d.advanced {
+        let out: [i64; 3] = [0, 0, 0]
+        let at: [f32; 3] = [100.0, 1000.0, 7000.0]
+        for i in 0..3u64 { out[i] = std.f32.round(overtone.eq.response(d.filters.view_of(), false, at[i])).to_i64() }
+        return out
+    }
+    match d.eq ?? 0 { 1 => [-3, 5, -1], 2 => [-1, 0, 6], 3 => [6, 0, -1], 5 => d.bands, 7 => [2, -2, 4], _ => [0, 0, 0] }
+}
+
+/// A gain in dB as a swing of the wave.
+fn share(gain: i64) -> f32 { 0.42 + gain.to_f32() * 0.095 }
+
+/// Whether to be listening now.
+pub fn State.listening(s: State) -> bool { s.music && s.link is .Ready }
+
+/// How far one part of the wave swings: the EQ alone, or what is playing with the EQ on top.
+fn swing(s: State, level: f32, gain: i64) -> f32 {
+    if s.listening() { 0.03 + std.num.min<f32>(level * share(gain) * 2.5, 1.5) } else { share(gain) }
+}
+
+/// The picture this state settles on, at the present moment and angle.
+fn aim(s: State) -> overtone.figure.Look {
+    let ready = s.link is .Ready
+    let mode = s.device.noise ?? overtone.protocol.NOISE_OFF
+    let tone = flavour(s.device)
+    let off = ready && s.device.worn == .Some(false)
+    overtone.figure.Look {
+        t: s.look.t
+        yaw: s.yaw
+        tilt: s.tilt + if off { 0.3 } else { 0.0 }
+        loose: if off { 1.0 } else { 0.0 }
+        charge: std.num.min<f32>((s.device.battery ?? 0).to_f32() / 100.0, 1.0)
+        quiet: if !ready { 0.0 } else { match mode { 1 => 1.0, 2 => 0.6, 3 => 0.25, 4 => 0.8, _ => 0.0 } }
+        open: if ready && mode == overtone.protocol.NOISE_TRANSPARENT { 1.0 } else { 0.0 }
+        ring: if s.ring is .Ringing { 1.0 } else { 0.0 }
+        awake: if ready { 1.0 } else { 0.0 }
+        adapt: if ready && mode == 4 { 1.0 } else { 0.0 }
+        wave: if ready && !off && (s.listening() && !(s.page is .Buttons) || s.page is .Equaliser && !(s.device.eq is .None)) { 1.0 } else { 0.0 }
+        bass: swing(s, s.ear.bass, tone[0])
+        mid: swing(s, s.ear.mid, tone[1])
+        treble: swing(s, s.ear.treble, tone[2])
+        part: picked(s)
+    }
+}
+
+/// Whether the picture needs frames: always while listening or in front, else until it settles.
+pub fn State.moving(s: State) -> bool { s.listening() || (s.focused && !s.still) || s.look != aim(s) }
+
+/// Milliseconds between frames: quick while something is changing, the wave follows a sound or the
+/// headphones are apart, slow while only the field drifts, slower still when nobody can see it.
+pub fn State.pace(s: State) -> i64 {
+    if s.covered || s.tuning { return 250 }
+    let lively = s.listening() && s.look.wave > 0.0 && std.num.max<f32>(s.ear.bass, std.num.max<f32>(s.ear.mid, s.ear.treble)) > 0.02
+    if lively || s.look.loose > 0.0 || s.look != aim(s) { 33 } else { 80 }
+}
+
+fn ease(from: f32, to: f32) -> f32 {
+    let gap = to - from
+    if gap < 0.004 && gap > -0.004 { to } else { from + gap * 0.14 }
+}
+
+pub fn State.tick(mut s: State) {
+    let to = aim(s)
+    if s.still { s.look = to; s.apart = to.loose; return }
+    s.apart = if to.loose > s.apart { std.num.min<f32>(s.apart + 0.035, to.loose) } else { std.num.max<f32>(s.apart - 0.035, to.loose) }
+    let at = s.look
+    // The ear has its own rise and fall.
+    let live = s.listening()
+    s.look = overtone.figure.Look {
+        t: at.t + s.pace().to_f32() / 1000.0
+        yaw: ease(at.yaw, to.yaw)
+        tilt: ease(at.tilt, to.tilt)
+        charge: ease(at.charge, to.charge)
+        quiet: ease(at.quiet, to.quiet)
+        open: ease(at.open, to.open)
+        ring: ease(at.ring, to.ring)
+        awake: ease(at.awake, to.awake)
+        loose: s.apart * s.apart * (3.0 - 2.0 * s.apart)
+        adapt: ease(at.adapt, to.adapt)
+        wave: ease(at.wave, to.wave)
+        bass: if live { to.bass } else { ease(at.bass, to.bass) }
+        mid: if live { to.mid } else { ease(at.mid, to.mid) }
+        treble: if live { to.treble } else { ease(at.treble, to.treble) }
+        part: to.part
+    }
+}
+
+fn queued(s: State, i: u64) -> u16 {
+    s.outbox[i][3].to_u16() | (s.outbox[i][4].to_u16() << 8)
+}
+
+/// Adds a frame, replacing any older one of its kind so a drag sends only where it has got to.
+/// Button changes are kept: each may be for a different button.
+fn State.queue(mut s: State, command: u16, payload: [u8]) {
+    if command != overtone.protocol.SET_BUTTON {
+        let i: u64 = 0
+        while i < s.outbox.len() {
+            if queued(s, i) == command { let _ = s.outbox.remove(i) ?? [] } else { i += 1 }
+        }
+    }
+    s.seq = if s.seq >= 250 { 1 } else { s.seq + 1 }
+    s.outbox.push(overtone.protocol.encode(command, s.seq, payload))
+}
+
+/// Takes in a report, unless a newer question about the same thing is still waiting to go out:
+/// that report predates the user's latest change.
+pub fn State.receive(mut s: State, f: overtone.protocol.Frame) {
+    for i in 0..s.outbox.len() {
+        if queued(s, i) == f.command | 0x8000 && f.command & 0x8000 == 0 { return }
+    }
+    // Answers about the EQ describe it as it was before the edits still to be sent.
+    if s.unsent && (f.command == 0x404D || f.command == 0x406D) { return }
+    let more = f.command == 0x4028 && f.payload.len() > 1 && f.payload[1] < 254 && f.payload[0] > f.payload[1] + 1
+    let next = if more { f.payload[1] + 1 } else { 0 }
+    s.device.apply(f)
+    // Sent around when they are taken off or put on, without saying which. The answer can lag behind.
+    if f.command == 0x6003 || f.command == 0x4002 {
+        s.asks = 8
+        s.queue(overtone.protocol.GET_WORN, [])
+    }
+    if more || f.command == 0xE00E { s.queue(overtone.protocol.GET_PEERS, [next]) }
+    if s.band >= s.device.filters.len() || s.device.filters[s.band].second != s.side { s.choose(s.side) }
+    if s.joining is .Some(id) {
+        for i in 0..s.device.peers.len() {
+            if s.device.peers[i].id == id && s.device.peers[i].on == s.join_to { s.joining = .None }
+        }
+    }
+}
+
+/// Shows one set of the EQ, starting at its first band.
+fn State.choose(mut s: State, side: bool) {
+    s.side = side
+    s.band = 0
+    for i in 0..s.device.filters.len() { if s.device.filters[i].second == side { s.band = i; return } }
+    s.side = false
+}
+
+/// Changes the chosen band, within what the headphones take.
+fn State.shape(mut s: State, f: overtone.eq.Filter) {
+    let (low, high) = overtone.eq.limits(s.device.filters.view_of(), s.band)
+    let new = overtone.eq.tidy(f, low, high)
+    if new == s.device.filters[s.band] { return }
+    s.device.filters[s.band] = new
+    s.unsent = true
+}
+
+/// Forgets the old device and asks the new one about everything.
+pub fn State.connected(mut s: State, name: str) {
+    s.name = name.clone()
+    s.device = overtone.protocol.Device {}
+    s.ring = .Quiet
+    s.tuning = false
+    s.unsent = false
+    s.joining = .None
+    s.missed = .None
+    s.page = .Equaliser
+    s.pose()
+    s.outbox.clear()
+    let questions: [u16; 12] = [
+        overtone.protocol.GET_BATTERY, overtone.protocol.GET_NOISE, overtone.protocol.GET_ADVANCED,
+        overtone.protocol.GET_EQ, overtone.protocol.GET_BANDS, overtone.protocol.GET_SPATIAL,
+        overtone.protocol.GET_WEAR, overtone.protocol.GET_LOW_LAG, overtone.protocol.GET_DUAL,
+        overtone.protocol.GET_BUTTONS, overtone.protocol.GET_FIRMWARE, overtone.protocol.GET_WORN,
+    ]
+    for q in questions {
+        // The Pro has its own set of spatial scenes: it answers this question but ignores SET_SPATIAL.
+        if q == overtone.protocol.GET_SPATIAL && name == "Nothing Headphone (1) Pro" { continue }
+        s.queue(q, [])
+    }
+    // 255 is the profile in use.
+    s.queue(overtone.protocol.GET_FILTERS, [255])
+    s.queue(overtone.protocol.GET_SECOND, [])
+    s.queue(overtone.protocol.GET_SECOND_FILTERS, [255])
+    s.queue(overtone.protocol.GET_PEERS, [0])
+}
+
+/// Applies a user action. Each change is followed by a question, so the window ends up showing
+/// what the headphones actually did.
+pub fn State.act(mut s: State, msg: Msg) {
+    match msg {
+        .Frame => { s.tick(); return }
+        .Focus(on) => {
+            s.focused = on
+            // Back from macOS's question, or from System Settings.
+            if on && s.listening() && !s.ear.heard { s.retry = true }
+            return
+        }
+        .Grab => { s.held = [s.look.yaw, s.look.tilt]; return }
+        .Turn { yaw, tilt } => {
+            s.yaw = s.held[0] + yaw.to_f32() / 1000.0
+            s.tilt = std.num.clamp<f32>(s.held[1] + tilt.to_f32() / 1000.0, -0.7, 1.2)
+            return
+        }
+        _ => {}
+    }
+    if !(s.link is .Ready) { return }
+    match msg {
+        .Open(page) => {
+            s.page = page
+            s.editing = .None
+            // Coming back later must ask again before making a sound.
+            if s.ring is .Confirm { s.ring = .Quiet }
+            if page is .Devices { s.queue(overtone.protocol.GET_PEERS, [0]) }
+            s.pose()
+        }
+        .Edit(i) => {
+            s.editing = if s.editing == .Some(i) { .None } else { .Some(i) }
+            s.pose()
+        }
+        .Noise(mode) => {
+            s.device.noise = .Some(mode)
+            s.queue(overtone.protocol.SET_NOISE, [1, mode, 0])
+            s.queue(overtone.protocol.GET_NOISE, [])
+        }
+        .Eq(preset) => {
+            // A preset is only heard once the advanced profile is off.
+            if s.device.advanced { s.queue(overtone.protocol.SET_ADVANCED, [0, 0]) }
+            s.device.advanced = false
+            s.device.eq = .Some(preset)
+            s.queue(overtone.protocol.SET_EQ, [preset, 0])
+            s.queue(overtone.protocol.GET_ADVANCED, [])
+            s.queue(overtone.protocol.GET_EQ, [])
+        }
+        .Advanced => {
+            s.device.advanced = true
+            s.queue(overtone.protocol.SET_ADVANCED, [1, 0])
+            s.queue(overtone.protocol.GET_ADVANCED, [])
+        }
+        .Band { slot, gain } => {
+            if s.device.bands[slot] == gain { return }
+            s.device.bands[slot] = gain
+            let payload = overtone.protocol.band_payload(s.device.bands)
+            s.queue(overtone.protocol.SET_BANDS, payload.view_of())
+            s.queue(overtone.protocol.GET_BANDS, [])
+        }
+        .Spatial(mode) => {
+            s.device.spatial = .Some(mode)
+            let on: u8 = if mode == 0 { 0 } else { 1 }
+            let tracking: u8 = if mode == 2 { 1 } else { 0 }
+            s.queue(overtone.protocol.SET_SPATIAL, [on, tracking])
+            s.queue(overtone.protocol.GET_SPATIAL, [])
+        }
+        .Wear(on) => {
+            s.device.wear = .Some(on)
+            s.queue(overtone.protocol.SET_WEAR, [1, 1, if on { 1 } else { 0 }])
+            s.queue(overtone.protocol.GET_WEAR, [])
+        }
+        .LowLag(on) => {
+            s.device.low_lag = .Some(on)
+            s.queue(overtone.protocol.SET_LOW_LAG, [if on { 1 } else { 2 }, 0])
+            s.queue(overtone.protocol.GET_LOW_LAG, [])
+        }
+        .Dual(on) => {
+            s.device.dual = .Some(on)
+            s.queue(overtone.protocol.SET_DUAL, [if on { 1 } else { 0 }])
+            s.queue(overtone.protocol.GET_DUAL, [])
+            s.queue(overtone.protocol.GET_PEERS, [0])
+        }
+        .Assign(b) => {
+            for i in 0..s.device.buttons.len() {
+                let old = s.device.buttons[i]
+                if old.control == b.control && old.gesture == b.gesture { s.device.buttons[i] = b }
+            }
+            s.queue(overtone.protocol.SET_BUTTON, [1, overtone.protocol.UNIT, b.control, b.gesture, b.action])
+            s.queue(overtone.protocol.GET_BUTTONS, [])
+        }
+        .Find(next) => {
+            if next is .Ringing { s.queue(overtone.protocol.SET_RING, [overtone.protocol.UNIT, 1]) }
+            if next is .Quiet && s.ring is .Ringing { s.queue(overtone.protocol.SET_RING, [overtone.protocol.UNIT, 0]) }
+            s.ring = next
+        }
+        .Music(on) => {
+            s.music = on
+            s.ear = overtone.ears.Ear {}
+        }
+        .Tune(on) => {
+            s.tuning = on && s.device.advanced && !s.device.filters.is_empty()
+            if s.tuning {
+                s.before = s.device.filters.clone()
+                s.choose(false)
+            }
+        }
+        .Side(second) => s.choose(second)
+        .Pick(i) => if i < s.device.filters.len() { s.band = i }
+        .Place { .. } | .Gain(_) | .Hertz(_) | .Width(_) => {
+            if s.band >= s.device.filters.len() { return }
+            let f = s.device.filters[s.band]
+            match msg {
+                .Place { hertz, gain } => { f.hertz = hertz; f.gain = gain }
+                .Gain(gain) => f.gain = gain
+                .Hertz(hertz) => f.hertz = hertz
+                .Width(q) => f.q = q
+                _ => {}
+            }
+            s.shape(f)
+        }
+        .AddBand => {
+            if !overtone.eq.can_add(s.device.filters.view_of(), s.side) { return }
+            s.band = overtone.eq.add(mut s.device.filters, s.side)
+            s.unsent = true
+        }
+        .DropBand => {
+            if !overtone.eq.can_drop(s.device.filters.view_of(), s.side) || s.band >= s.device.filters.len() { return }
+            let _ = s.device.filters.remove(s.band) ?? overtone.eq.Filter {}
+            s.choose(s.side)
+            s.unsent = true
+        }
+        .Undo => {
+            s.device.filters = s.before.clone()
+            s.choose(s.side)
+            s.unsent = true
+        }
+        .Settle => {
+            if !s.unsent { return }
+            s.unsent = false
+            let main = overtone.protocol.filter_payload(s.device.filters.view_of(), false)
+            s.queue(overtone.protocol.SET_FILTERS, main.view_of())
+            if overtone.eq.flexible(s.device.filters.view_of()) {
+                if !s.device.second { s.queue(overtone.protocol.SET_SECOND, [1]) }
+                let second = overtone.protocol.filter_payload(s.device.filters.view_of(), true)
+                s.queue(overtone.protocol.SET_SECOND_FILTERS, second.view_of())
+                s.queue(overtone.protocol.GET_SECOND, [])
+                s.queue(overtone.protocol.GET_SECOND_FILTERS, [255])
+            }
+            s.queue(overtone.protocol.GET_FILTERS, [255])
+        }
+        .Join(i) => {
+            if i >= s.device.peers.len() || s.joining is .Some(_) || s.device.peers[i].here { return }
+            let id = s.device.peers[i].id
+            s.join_to = !s.device.peers[i].on
+            s.joining = .Some(id)
+            s.missed = .None
+            s.looks = 0
+            s.queue(overtone.protocol.SET_PEER, [if s.join_to { 1 } else { 0 }, id[0], id[1], id[2], id[3], id[4], id[5]])
+        }
+        .Look => {
+            s.looks += 1
+            if s.looks > 6 { s.missed = s.joining; s.joining = .None } else { s.queue(overtone.protocol.GET_PEERS, [0]) }
+        }
+        .PollBattery => s.queue(overtone.protocol.GET_BATTERY, [])
+        .PollWorn => {
+            if s.asks > 0 { s.asks -= 1 }
+            s.queue(overtone.protocol.GET_WORN, [])
+        }
+        .Wake | .Pump | .Frame | .Focus(_) | .Grab | .Turn { .. } => {}
+    }
+}

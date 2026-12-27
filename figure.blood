@@ -1,0 +1,468 @@
+/// The picture at the top of the window: a pair of headphones in 3D, shaded and dithered down to
+/// coloured dots, inside a field of dots that stands for the sound around them.
+namespace overtone.figure
+
+/// Size in dots, and in points. One dot is two points, or four pixels on a Retina screen.
+pub const COLS: u64 = 240
+pub const ROWS: u64 = 135
+pub const WIDTH: f32 = 480.0
+pub const HEIGHT: f32 = 270.0
+const CELL: u64 = 4
+/// Dots to one unit of the model, whose headband has a radius of one.
+const SCALE: f32 = 48.0
+/// The height in the model that sits at the middle of the picture.
+const MIDDLE: f32 = -0.16
+const PI: f32 = 3.1415927
+
+/// A part of the headphones that can be lit up.
+@derive(Copy, Eq)
+pub enum Part { None, Roller, Button }
+
+/// What the picture shows. Every amount runs from 0 to 1.
+@derive(Copy, Eq)
+pub struct Look {
+    /// Seconds, for everything that moves by itself.
+    pub t: f32 = 0.0
+    /// How far the headphones are turned and tipped, in radians. At zero they face the viewer.
+    pub yaw: f32 = -1.9
+    pub tilt: f32 = 0.2
+    /// The lit share of the headband.
+    pub charge: f32 = 0.0
+    /// How large a silence noise cancelling holds open, and how much that silence breathes.
+    pub quiet: f32 = 0.0
+    pub adapt: f32 = 0.0
+    /// Outside sound reaching the ears.
+    pub open: f32 = 0.0
+    /// The find sound playing.
+    pub ring: f32 = 0.0
+    /// Connected.
+    pub awake: f32 = 0.0
+    /// Taken off: the headphones come apart into drifting dots.
+    pub loose: f32 = 0.0
+    /// The wave between the ears, and how much bass, mid and treble it carries. Music can push these past 1.
+    pub wave: f32 = 0.0
+    pub bass: f32 = 0.4
+    pub mid: f32 = 0.4
+    pub treble: f32 = 0.4
+    pub part: Part = .None
+}
+
+const PALETTE: [u32; 12] = [
+    0x0a0a0a,
+    0x2c2c2c, 0x5c5c5c, 0x9c9c9c, 0xdcdad6, 0xfff8f2,
+    0x4b1a26, 0x9a1730, 0xdc1f3a, 0xff5e74, 0xffe6e4,
+    0x0a0a0a,
+]
+const GREY: u8 = 0
+const RED: u8 = 5
+/// The headphones where they are too dark to see: black, but still in front of the field.
+const SHADOW: u8 = 11
+
+const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+@derive(Copy)
+struct V3 { x: f32, y: f32, z: f32 }
+
+fn over(a: f32) -> f32 { if a > 0.0 { a } else { 0.0 } }
+fn len2(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+fn len3(x: f32, y: f32, z: f32) -> f32 { std.f32.sqrt(x * x + y * y + z * z) }
+fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+// The cups hang at this height and this far out. In them, z runs from the back of the head to the
+// front and `out` runs away from the head. The wearer's right ear is at negative x.
+const CUP_Y: f32 = -0.78
+const CUP_X: f32 = 0.93
+
+/// Distance to a rectangle with rounded corners, in the plane of a cup's face.
+fn tile(u: f32, v: f32, half_u: f32, half_v: f32, corner: f32) -> f32 {
+    let x = std.f32.abs(u) - half_u + corner
+    let y = std.f32.abs(v) - half_v + corner
+    len2(over(x), over(y)) + least(most(x, y), 0.0) - corner
+}
+
+/// Gives a flat outline some thickness and a soft edge.
+fn slab(outline: f32, off: f32, half: f32, soft: f32) -> f32 {
+    let a = outline + soft
+    let b = std.f32.abs(off) - half + soft
+    len2(over(a), over(b)) + least(most(a, b), 0.0) - soft
+}
+
+/// The strap: wide and flat, thicker where its ends slide out, padded under the top.
+fn band(p: V3) -> f32 {
+    let ax = std.f32.abs(p.x)
+    let r = len2(p.x, p.y)
+    let across = if p.y > 0.0 { r - 1.0 } else { ax - 1.0 }
+    let below = over(-p.y - 0.06)
+    let sleeve = p.y < 0.52
+    let thick: f32 = if sleeve { 0.03 } else { 0.012 }
+    let wide: f32 = if sleeve { 0.165 } else { 0.145 }
+    let strap = len3(over(std.f32.abs(across) - thick), below, over(std.f32.abs(p.z) - wide)) - 0.022
+    let pad = len3(over(std.f32.abs(r - 0.925) - 0.012), over(0.6 - p.y), over(std.f32.abs(p.z) - 0.1)) - 0.035
+    least(strap, pad)
+}
+
+/// The thin link between the strap and a cup.
+fn stem(p: V3) -> f32 {
+    len3(over(std.f32.abs(std.f32.abs(p.x) - 0.98) - 0.012), over(std.f32.abs(p.y + 0.15) - 0.12), over(std.f32.abs(p.z) - 0.045)) - 0.014
+}
+
+/// The metal of a cup: a squarish plate with a raised oval on it.
+fn plate(u: f32, v: f32, out: f32) -> f32 {
+    least(slab(tile(u, v, 0.47, 0.58, 0.19), out, 0.1, 0.035), slab(tile(u, v, 0.375, 0.475, 0.34), out - 0.11, 0.06, 0.025))
+}
+
+fn cushion(u: f32, v: f32, out: f32) -> f32 {
+    len2(tile(u, v, 0.29, 0.4, 0.27), out + 0.2) - 0.125
+}
+
+/// The round button near the top front corner of a cup.
+fn knob(u: f32, v: f32, out: f32) -> f32 { slab(len2(u - 0.335, v - 0.44) - 0.06, out - 0.1, 0.025, 0.012) }
+
+/// The roller and, below it, the paddle: both stick out of the back edge of the right cup.
+fn roller(u: f32, v: f32, out: f32) -> f32 { slab(len2(u + 0.45, (v - 0.24) * 0.62) - 0.062, out, 0.05, 0.015) }
+fn paddle(u: f32, v: f32, out: f32) -> f32 { slab(tile(u + 0.47, v + 0.06, 0.03, 0.12, 0.02), out, 0.04, 0.012) }
+
+fn cup(p: V3) -> f32 {
+    let v = p.y - CUP_Y
+    let out = std.f32.abs(p.x) - CUP_X
+    // Far away, a box around the whole cup is close enough and much quicker.
+    let far = len3(over(std.f32.abs(p.z) - 0.55), over(std.f32.abs(v) - 0.6), over(std.f32.abs(out + 0.08) - 0.27))
+    if far > 0.12 { return far }
+    let d = least(least(plate(p.z, v, out), cushion(p.z, v, out)), knob(p.z, v, out))
+    if p.x < 0.0 { least(d, least(roller(p.z, v, out), paddle(p.z, v, out))) } else { d }
+}
+
+fn solid(p: V3) -> f32 { least(least(band(p), stem(p)), cup(p)) }
+
+/// Turns a view-space point into the model's space.
+fn turn(p: V3, sy: f32, cy: f32, sp: f32, cp: f32) -> V3 {
+    let y = p.y * cp - p.z * sp
+    let z = p.y * sp + p.z * cp
+    V3 { x: p.x * cy - z * sy, y, z: p.x * sy + z * cy }
+}
+
+/// The colour index of a surface with brightness `lum` at a dot, by ordered dithering.
+fn shade(lum: f32, ramp: u8, col: u64, row: u64) -> u8 {
+    let step = (BAYER[row % 4 * 4 + col % 4].to_f32() + 0.5) / 16.0
+    let level = std.num.clamp<f32>(std.f32.floor(lum * 5.0 + step), 0.0, 5.0).to_u8()
+    if level == 0 { 0 } else { ramp + level }
+}
+
+pub struct Stage {
+    /// The headphones alone, redrawn only when they turn or their charge changes.
+    body: Vec<u8>
+    /// The headphones coming apart, while they do.
+    dust: Vec<u8>
+    /// What the two images show now, a colour index for each dot.
+    shown: Vec<u8>
+    shown_wave: Vec<u8>
+    /// Each dot's ring of the field, its own fixed noise, and how much the picture's edge fades it.
+    away: Vec<u16>
+    grain: Vec<f32>
+    fade: Vec<f32>
+    /// The headphones and the field, as RGBA ready to upload.
+    pub pixels: Vec<u8>
+    /// The wave alone, see-through around it. It lies over the middle of the picture, and is small
+    /// because it changes far more often.
+    pub wave: Vec<u8>
+    drawn: Look = Look { yaw: 99.0 }
+    field_t: f32 = 0.0
+}
+
+/// Seconds between redraws of the drifting field.
+const FIELD_STEP: f32 = 0.075
+
+pub const PIXEL_W: u64 = 960
+pub const PIXEL_H: u64 = 540
+
+/// The columns the wave can reach: the ears are never more than 34 dots from the middle.
+const WAVE_COLS: u64 = 72
+const WAVE_LEFT: u64 = 84
+pub const WAVE_W: u64 = 288
+pub const WAVE_WIDTH: f32 = 144.0
+
+pub fn Stage.new() -> Stage {
+    let away = Vec.with_capacity<u16>(COLS * ROWS)
+    let fade = Vec.with_capacity<f32>(COLS * ROWS)
+    let grain = Vec.with_capacity<f32>(COLS * ROWS)
+    let seed: u32 = 2463534242
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let x = (col.to_f32() - 119.5) / SCALE
+            let y = (67.0 - row.to_f32()) / SCALE
+            away.push(std.num.min<f32>(std.f32.sqrt(x * x + y * y) * RINGS_PER_UNIT, 511.0).to_u16())
+            // The field thins out to nothing at every edge.
+            let down = row.to_f32() / ROWS.to_f32()
+            let over_x = col.to_f32() / COLS.to_f32()
+            fade.push(0.72 * std.num.min<f32>(1.0, 5.0 * std.num.min<f32>(down, 1.0 - down)) * std.num.min<f32>(1.0, 5.0 * std.num.min<f32>(over_x, 1.0 - over_x)))
+            seed ^= seed << 13
+            seed ^= seed >> 17
+            seed ^= seed << 5
+            grain.push((seed % 1024).to_f32() / 1024.0)
+        }
+    }
+    let pixels = Vec.filled<u8>(PIXEL_W * PIXEL_H * 4, 10)
+    let i: u64 = 3
+    while i < pixels.len() { pixels[i] = 255; i += 4 }
+    Stage {
+        body: Vec.filled<u8>(COLS * ROWS, 0)
+        dust: Vec.filled<u8>(COLS * ROWS, 0)
+        shown: Vec.filled<u8>(COLS * ROWS, 0)
+        shown_wave: Vec.filled<u8>(WAVE_COLS * ROWS, 0)
+        away, grain, fade, pixels
+        wave: Vec.filled<u8>(WAVE_W * PIXEL_H * 4, 0)
+    }
+}
+
+/// How bright and which colour the surface at `p` is, given how the light meets it.
+fn paint_of(p: V3, look: Look, facing: f32, shine: f32, rim: f32) -> (f32, u8) {
+    let s2 = shine * shine
+    let s8 = s2 * s2 * s2 * s2
+    let lum = 0.12 + 0.6 * facing + 0.5 * s8 * s2 + 0.2 * rim * rim
+    let skin = band(p)
+    let link = stem(p)
+    let shell = cup(p)
+    if skin <= link && skin <= shell {
+        let reach = if p.y > 0.0 { -p.x / len2(p.x, p.y) } else if p.x < 0.0 { 1.0 } else { -1.0 }
+        if look.charge > 0.0 && reach >= std.f32.cos(PI * look.charge) { return (least(lum * 0.78 + 0.1, 0.86), RED) }
+        return (lum * 0.5, GREY)
+    }
+    if link <= shell { return (lum * 0.55, GREY) }
+    let v = p.y - CUP_Y
+    let out = std.f32.abs(p.x) - CUP_X
+    let right = p.x < 0.0
+    if right && roller(p.z, v, out) < 0.012 { return if look.part is .Roller { (0.5 + 0.5 * facing, RED) } else { (lum * 0.7, GREY) } }
+    if right && paddle(p.z, v, out) < 0.012 { return (lum * 0.7, GREY) }
+    if knob(p.z, v, out) < 0.012 && out > 0.1 { return if right && look.part is .Button { (0.5 + 0.5 * facing, RED) } else { (lum * 0.8, GREY) } }
+    if cushion(p.z, v, out) < plate(p.z, v, out) { return (lum * 0.42, GREY) }
+    // Down inside the ear pad.
+    if out < 0.0 && tile(p.z, v, 0.29, 0.4, 0.27) < 0.0 { return (lum * 0.24, GREY) }
+    // Through the window: a disc, a ring around it, and the marker that tells right from left.
+    if out > 0.15 && tile(p.z, v, 0.315, 0.415, 0.29) < 0.0 {
+        if std.f32.abs(p.z - 0.265) < 0.04 && std.f32.abs(v + 0.02) < 0.045 { return if right { (0.72, RED) } else { (0.95, GREY) } }
+        let r = len2(p.z, v)
+        let inside: f32 = if r < 0.075 { 0.34 } else if r < 0.17 { 0.16 } else if r < 0.195 { 0.42 } else if std.f32.abs(r - 0.27) < 0.012 { 0.26 } else { 0.07 }
+        return (inside + 0.75 * s8 * s8 * s8, GREY)
+    }
+    (lum, GREY)
+}
+
+/// Draws the headphones alone, as colour indexes, on a grid of any size.
+pub fn cast(mut cells: Vec<u8>, look: Look, cols: u64, rows: u64, scale: f32) {
+    let (sy, cy) = (std.f32.sin(look.yaw), std.f32.cos(look.yaw))
+    let (sp, cp) = (std.f32.sin(-look.tilt), std.f32.cos(-look.tilt))
+    let ahead = turn(V3 { x: 0.0, y: 0.0, z: -1.0 }, sy, cy, sp, cp)
+    let lamp = turn(V3 { x: -0.5, y: 0.62, z: 0.6 }, sy, cy, sp, cp)
+    let half = turn(V3 { x: -0.28, y: 0.35, z: 0.89 }, sy, cy, sp, cp)
+    let mid_x = (cols.to_f32() - 1.0) * 0.5
+    let mid_y = (rows.to_f32() - 1.0) * 0.5
+    for row in 0..rows {
+        for col in 0..cols {
+            let at = row * cols + col
+            cells[at] = 0
+            let x = (col.to_f32() - mid_x) / scale
+            let y = (mid_y - row.to_f32()) / scale
+            if x * x + y * y > 2.9 || std.f32.abs(x) > 1.3 { continue }
+            let p = turn(V3 { x, y, z: 2.0 }, sy, cy, sp, cp)
+            p.y += MIDDLE
+            let gone: f32 = 0.0
+            let hit = false
+            for _ in 0..48u64 {
+                let d = solid(p)
+                if d < 0.004 { hit = true; break }
+                gone += d
+                if gone > 4.0 { break }
+                p = V3 { x: p.x + ahead.x * d, y: p.y + ahead.y * d, z: p.z + ahead.z * d }
+            }
+            if !hit { continue }
+            let e: f32 = 0.004
+            let here = solid(p)
+            let nx = solid(V3 { x: p.x + e, ..p }) - here
+            let ny = solid(V3 { y: p.y + e, ..p }) - here
+            let nz = solid(V3 { z: p.z + e, ..p }) - here
+            let n = len3(nx, ny, nz) + 0.00001
+            let facing = over((nx * lamp.x + ny * lamp.y + nz * lamp.z) / n)
+            let shine = over((nx * half.x + ny * half.y + nz * half.z) / n)
+            let rim = 1.0 - over(-(nx * ahead.x + ny * ahead.y + nz * ahead.z) / n)
+            let (lum, ramp) = paint_of(p, look, facing, shine, rim)
+            let c = shade(lum * (0.4 + 0.6 * look.awake), ramp, col, row)
+            cells[at] = if c == 0 { SHADOW } else { c }
+        }
+    }
+}
+
+/// The field's strength at one distance from the middle: a part every dot shares, and a part that
+/// goes by the dot's own grain.
+@derive(Copy)
+struct Ring { base: f32 = 0.0, grain: f32 = 0.0 }
+
+/// How far through being put on or taken off they are: 0 at either end, 1 halfway.
+fn flash(look: Look) -> f32 { 4.0 * look.loose * (1.0 - look.loose) }
+
+/// Distances the field is worked out for. The corners of the picture are 2.9 units out.
+const RINGS: u64 = 512
+const RINGS_PER_UNIT: f32 = 170.0
+
+fn ring_at(look: Look, away: f32) -> Ring {
+    // Sound rolls in from outside; while searching or ringing, waves go out instead.
+    let inward = 0.5 + 0.5 * std.f32.sin(away * 13.0 + look.t * 2.6)
+    let outward = 0.5 + 0.5 * std.f32.sin(away * 13.0 - look.t * (3.0 + 5.0 * look.ring))
+    let rolling = inward * inward * (0.3 * std.num.min<f32>(look.quiet * 4.0, 1.0) + 0.42 * look.open)
+    let radius = 1.22 + 0.4 * look.quiet + 0.07 * look.adapt * std.f32.sin(look.t * 1.3)
+    let hushed: f32 = if look.quiet > 0.02 && away < radius { 1.0 - std.num.min<f32>(look.quiet * 4.0, 1.0) } else { 1.0 }
+    let heard = hushed * look.awake * (1.0 - look.ring)
+    let seeking = outward * outward * outward * over(1.0 - away * 0.42) * 0.5
+    let loud = outward * outward * over(1.25 - away * 0.4)
+    // One ring runs out as they are put on, and in as they are taken off.
+    let pulse = over(1.0 - std.f32.abs(away - (1.0 - look.loose) * 2.6) * 4.0) * flash(look)
+    Ring {
+        base: 1.2 * pulse + 0.35 * rolling * heard + seeking * (1.0 - look.awake) * (1.0 - look.ring) + loud * look.ring
+        grain: (0.1 + 0.65 * rolling) * heard
+    }
+}
+
+/// Where the wave runs in one column of dots: its resting height and how far it swings from it.
+@derive(Copy)
+struct Swing { rest: f32 = 0.0, by: f32 = 0.0 }
+
+/// The wave from ear to ear, a value for each column. Outside the ears it is flat.
+fn swings(look: Look) -> [Swing; 240] {
+    let out = [Swing {}; 240]
+    if look.wave <= 0.0 { return out }
+    let (sy, cy) = (std.f32.sin(look.yaw), std.f32.cos(look.yaw))
+    let (sp, cp) = (std.f32.sin(-look.tilt), std.f32.cos(-look.tilt))
+    // The middle of each ear cushion, as seen on screen.
+    let across = cy * 0.7
+    let level = (CUP_Y - MIDDLE) * cp
+    let lean = sy * 0.7 * sp
+    let a = (-across, level + lean)
+    let b = (across, level - lean)
+    if b.0 < a.0 { let c = a; a = b; b = c }
+    for col in 0..COLS {
+        let s = ((col.to_f32() - 119.5) / SCALE - a.0) / (b.0 - a.0 + 0.0001)
+        if s <= 0.0 || s >= 1.0 { continue }
+        let swell = std.f32.sin(PI * s)
+        let by = look.bass * 0.24 * std.f32.sin(s * 7.0 - look.t * 3.1)
+            + look.mid * 0.15 * std.f32.sin(s * 19.0 - look.t * 5.3)
+            + look.treble * 0.1 * std.f32.sin(s * 47.0 - look.t * 8.7)
+        out[col] = Swing { rest: a.1 + (b.1 - a.1) * s, by: by * swell * look.wave }
+    }
+    out
+}
+
+/// The wave's strength at height `y`: bright on the line, faint between it and its resting height.
+fn wave_at(w: Swing, y: f32) -> f32 {
+    if w.by == 0.0 { return 0.0 }
+    let up = y - w.rest
+    let edge = 1.0 - std.f32.abs(up - w.by) * 30.0
+    if edge > 0.0 { return 0.5 + 0.45 * edge }
+    if (up > 0.0) == (w.by > 0.0) && std.f32.abs(up) < std.f32.abs(w.by) { 0.16 } else { 0.0 }
+}
+
+/// Colours one dot of an RGBA image: three pixels of colour and one of gap, so the dots stay separate.
+fn dot(mut pixels: Vec<u8>, width: u64, col: u64, row: u64, rgb: u32, alpha: u8) {
+    for py in 0..(CELL - 1) {
+        let i = ((row * CELL + py) * width + col * CELL) * 4
+        for px in 0..(CELL - 1) {
+            pixels[i + px * 4] = (rgb >> 16).to_u8()
+            pixels[i + px * 4 + 1] = (rgb >> 8 & 0xff).to_u8()
+            pixels[i + px * 4 + 2] = (rgb & 0xff).to_u8()
+            pixels[i + px * 4 + 3] = alpha
+        }
+    }
+}
+
+/// Which images `Stage.paint` changed.
+@derive(Copy, Eq)
+pub struct Fresh { pub picture: bool = false, pub wave: bool = false }
+
+/// Brings the images up to date.
+pub fn Stage.paint(mut s: Stage, look: Look) -> Fresh {
+    let was = s.drawn
+    if look == was { return Fresh {} }
+    s.drawn = look
+    let turned = look.yaw != was.yaw || look.tilt != was.tilt || look.charge != was.charge || look.awake != was.awake || look.part != was.part
+    if turned { cast(mut s.body, look, COLS, ROWS, SCALE) }
+    // The field only drifts, so it keeps its own slower time unless something else about it changed.
+    // Loose dots move too far for that.
+    let changed = turned || look.quiet != was.quiet || look.adapt != was.adapt || look.open != was.open || look.ring != was.ring || look.loose != was.loose
+    let fresh = Fresh {}
+    if changed || look.loose > 0.0 || std.f32.abs(look.t - s.field_t) > FIELD_STEP {
+        s.field_t = look.t
+        fresh.picture = s.paint_field(look)
+    }
+    if turned || look.wave > 0.0 || was.wave > 0.0 { fresh.wave = s.paint_wave(look) }
+    fresh
+}
+
+/// Lets some of the headphones' dots go. Each rises from its place, dims, and starts again.
+fn Stage.scatter(mut s: Stage, look: Look) {
+    let share = 0.6 * look.loose
+    for at in 0..COLS * ROWS {
+        let c = s.body[at]
+        s.dust[at] = if c != 0 && s.grain[at] < share { SHADOW } else { c }
+    }
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let at = row * COLS + col
+            let c = s.body[at]
+            if c == 0 || c == SHADOW || s.grain[at] >= share { continue }
+            let own = s.grain[at] * 61.0 - std.f32.floor(s.grain[at] * 61.0)
+            let age = own + look.t * (0.1 + 0.1 * own)
+            let gone = (age - std.f32.floor(age)) * look.loose
+            let x = col.to_f32() + gone * ((col.to_f32() - 119.5) * 0.4 + 10.0 * std.f32.sin(look.t * 0.9 + own * 6.3))
+            let y = row.to_f32() - gone * (30.0 + 40.0 * own)
+            if x < 0.0 || y < 0.0 || x >= COLS.to_f32() { continue }
+            let ramp = if c > RED { RED } else { GREY }
+            let level = std.f32.ceil((c - ramp).to_f32() * (1.0 - gone)).to_u8()
+            if level > 0 { s.dust[y.to_u64() * COLS + x.to_u64()] = ramp + level }
+        }
+    }
+}
+
+/// Draws the headphones and the field. False means no dot changed.
+fn Stage.paint_field(mut s: Stage, look: Look) -> bool {
+    let field: u8 = if look.ring > 0.5 || flash(look) > 0.2 { RED } else { GREY }
+    if look.loose > 0.0 { s.scatter(look) }
+    let rings = [Ring {}; 512]
+    for i in 0..RINGS { rings[i] = ring_at(look, i.to_f32() / RINGS_PER_UNIT) }
+    let any = false
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let at = row * COLS + col
+            let c = if look.loose > 0.0 { s.dust[at] } else { s.body[at] }
+            if c == 0 {
+                let r = rings[s.away[at].to_u64()]
+                c = shade((r.base + r.grain * s.grain[at]) * s.fade[at], field, col, row)
+            }
+            if c == s.shown[at] { continue }
+            s.shown[at] = c
+            any = true
+            dot(mut s.pixels, PIXEL_W, col, row, PALETTE[c.to_u64()], 255)
+        }
+    }
+    any
+}
+
+/// Draws the wave wherever the headphones are not in front of it. False means no dot changed.
+fn Stage.paint_wave(mut s: Stage, look: Look) -> bool {
+    let swing = swings(look)
+    let any = false
+    for row in 0..ROWS {
+        let y = (67.0 - row.to_f32()) / SCALE
+        for col in 0..WAVE_COLS {
+            let from = WAVE_LEFT + col
+            let w = if s.body[row * COLS + from] == 0 { wave_at(swing[from], y) } else { 0.0 }
+            // Between its bright dots the wave hides the field with black.
+            let lit = shade(w, RED, from, row)
+            let c: u8 = if w > 0.0 && lit == 0 { SHADOW } else { lit }
+            let at = row * WAVE_COLS + col
+            if c == s.shown_wave[at] { continue }
+            s.shown_wave[at] = c
+            any = true
+            dot(mut s.wave, WAVE_W, col, row, PALETTE[c.to_u64()], if c == 0 { 0 } else { 255 })
+        }
+    }
+    any
+}

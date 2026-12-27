@@ -1,0 +1,143 @@
+/// Reports captured from a Headphone (1) Pro on firmware 1.0.1.64.
+namespace overtone.protocol
+
+fn feed(mut d: Device, bytes: [u8]) {
+    let .Some(f) = decode(bytes) else { assert false; return }
+    d.apply(f)
+}
+
+test "requests match known-good frames" {
+    assert encode(GET_EQ, 1, []) == [0x55, 0x60, 0x01, 0x1F, 0xC0, 0x00, 0x00, 0x01, 0x8C, 0xDD]
+    assert encode(SET_RING, 1, [UNIT, 1]) == [0x55, 0x60, 0x01, 0x02, 0xF0, 0x02, 0x00, 0x01, 0x06, 0x01, 0xD7, 0xC8]
+}
+
+test "captured reports fill in the device" {
+    let d = Device {}
+    feed(mut d, [0x55, 0x60, 0x01, 0x07, 0x40, 0x03, 0x00, 0x01, 0x01, 0x06, 0x1E])
+    feed(mut d, [0x55, 0x60, 0x01, 0x1E, 0x40, 0x06, 0x00, 0x02, 0x01, 0x01, 0x00, 0x02, 0x01, 0x00])
+    feed(mut d, [0x55, 0x60, 0x01, 0x4C, 0x40, 0x01, 0x00, 0x05, 0x01])
+    feed(mut d, [0x55, 0x60, 0x01, 0x0E, 0x40, 0x13, 0x00, 0x09, 0x09, 0x01, 0x01, 0x02, 0x01, 0x07, 0x01, 0x09, 0x01, 0x0A, 0x01, 0x0B, 0x00, 0x0E, 0x01, 0x12, 0x01, 0x15, 0x01])
+    feed(mut d, [0x55, 0x60, 0x01, 0x41, 0x40, 0x01, 0x00, 0x0A, 0x02])
+    feed(mut d, [0x55, 0x60, 0x01, 0x42, 0x40, 0x08, 0x00, 0x0B, 0x31, 0x2E, 0x30, 0x2E, 0x31, 0x2E, 0x36, 0x34])
+    feed(mut d, [0x55, 0x60, 0x01, 0x18, 0x40, 0x0D, 0x00, 0x0C, 0x03, 0x06, 0x01, 0x07, 0x16, 0x06, 0x0A, 0x01, 0x0B, 0x06, 0x0A, 0x07, 0x01])
+    assert d.battery == .Some(30)
+    assert !d.charging
+    assert d.noise == .Some(NOISE_HIGH)
+    assert d.advanced
+    assert d.wear == .Some(true)
+    assert d.low_lag == .Some(false)
+    assert d.firmware == "1.0.1.64"
+    assert d.buttons.len() == 3
+    assert d.buttons[1] == Button { control: 0x0A, gesture: 1, action: 0x0B }
+}
+
+test "taking the headphones off shows" {
+    let d = Device {}
+    assert d.worn is .None
+    // Recorded from a real Headphone (1) Pro: worn, just taken off, still off, back on.
+    d.apply(Frame { command: 0x400A, payload: [1, 6, 0x8C] })
+    assert d.worn == .Some(true)
+    d.apply(Frame { command: 0x400A, payload: [1, 6, 0x8A] })
+    assert d.worn == .Some(false)
+    d.apply(Frame { command: 0x400A, payload: [1, 6, 0x82] })
+    assert d.worn == .Some(false)
+    d.apply(Frame { command: 0x400A, payload: [1, 6, 0x8C] })
+    assert d.worn == .Some(true)
+}
+
+test "leaving noise cancelling keeps its strength" {
+    let d = Device {}
+    d.apply(Frame { command: 0xE003, payload: [1, 3, 0] })
+    d.apply(Frame { command: 0xE003, payload: [1, NOISE_TRANSPARENT, 0] })
+    assert d.noise == .Some(NOISE_TRANSPARENT)
+    assert d.strength == 3
+}
+
+test "custom bands survive a round trip" {
+    let d = Device {}
+    let payload = band_payload([6, 0, -3])
+    assert payload.len() == 53
+    d.apply(Frame { command: 0x4044, payload: move payload })
+    assert d.bands[0] == 6 && d.bands[1] == 0 && d.bands[2] == -3
+}
+
+test "damaged input is refused or ignored" {
+    let good = encode(0x4041, 1, [1])
+    assert decode(good.view_of()) is .Some(_)
+    good[8] = 2
+    assert decode(good.view_of()) is .None
+    assert decode([0x55, 0x60, 0x01]) is .None
+    assert decode([0x55, 0x60, 0x01, 0x07, 0x40, 0xFF, 0x00, 0x01]) is .None
+    // Every report, cut short at every length, must neither trap nor be trusted.
+    let d = Device {}
+    for command in [0x4007u16, 0x400E, 0x4018, 0x401E, 0x401F, 0x4027, 0x4041, 0x4042, 0x4028, 0x4044, 0x404C, 0x404D, 0x404F, 0x406C, 0x406D, 0xE001, 0xE003, 0xE006, 0xE00E] {
+        for n in 0..24 { d.apply(Frame { command, payload: Vec.filled<u8>(n, 0xFF) }) }
+    }
+    assert d.bands[0] == 0
+}
+
+test "a noise change made on the headphones is heard" {
+    // Captured from a Headphone (1) Pro.
+    let .Some(f) = decode(b"\x55\x20\x03\x03\x60\x03\x00\x00\x01\x07\x00\x70\x63") else { assert false; return }
+    let d = Device {}
+    d.apply(f)
+    assert d.noise == .Some(NOISE_TRANSPARENT)
+}
+
+// Captured, with the firmware's leftovers after the last band.
+const MAIN_SET: [u8; 66] = [
+    0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0xDC, 0x42, 0x00, 0x00, 0x80, 0x3F,
+    0x01, 0x00, 0x00, 0xC0, 0x3F, 0x00, 0x00, 0x9B, 0x43, 0x00, 0x00, 0x80, 0x3F,
+    0x01, 0x00, 0x00, 0x00, 0xBF, 0x00, 0x00, 0xCD, 0x43, 0x00, 0x00, 0x80, 0x3F,
+    0x01, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x2F, 0x45, 0x00, 0x00, 0x80, 0x3F,
+    0xF8, 0x1C, 0x5A, 0xA5, 0x5B, 0xB5, 0x30, 0x74,
+]
+const SECOND_SET: [u8; 34] = [
+    0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x40, 0xCE, 0x45, 0x00, 0x00, 0x80, 0x3F,
+    0x01, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x60, 0x6A, 0x46, 0x9A, 0x99, 0x99, 0x3E,
+    0x9C, 0x29,
+]
+
+fn owned(b: [u8]) -> Vec<u8> { [x for x in b] }
+
+test "both sets of the advanced profile are read, and written back the same" {
+    let d = Device {}
+    d.apply(Frame { command: 0x406D, payload: owned(SECOND_SET) })
+    d.apply(Frame { command: 0x404D, payload: owned(MAIN_SET) })
+    assert d.filters.len() == 6
+    assert d.filters[1] == overtone.eq.Filter { gain: 1.5, hertz: 310.0 }
+    assert d.filters[4] == overtone.eq.Filter { gain: 1.0, hertz: 6600.0, second: true }
+    let main = filter_payload(d.filters.view_of(), false)
+    let second = filter_payload(d.filters.view_of(), true)
+    assert main.len() == 58 && second.len() == 32
+    // Everything but the total gain, which makes room for the largest boost.
+    assert main.view_of()[6..58] == MAIN_SET[6..58]
+    assert second.view_of()[6..32] == SECOND_SET[6..32]
+    assert f32_at(main.view_of(), 2) == -1.0 && f32_at(second.view_of(), 2) == -1.0
+}
+
+test "a set with a senseless value in it is left alone" {
+    let d = Device {}
+    d.apply(Frame { command: 0x404D, payload: owned(MAIN_SET) })
+    let bad = owned(MAIN_SET)
+    bad[14] = 0xFF
+    bad[13] = 0xFF
+    d.apply(Frame { command: 0x404D, payload: move bad })
+    assert d.filters.len() == 4 && d.filters[0].hertz == 110.0
+}
+
+test "paired devices are read, and follow what happens to them" {
+    // As captured, with other names and addresses.
+    let list = b"\x01\x00\x02\x00\x01\x02\x03\x04\x05\x06\x05Phone\x11\x0A\x0B\x0C\x0D\x0E\x0F\x03Mac"
+    let d = Device {}
+    d.apply(Frame { command: 0x4028, payload: owned(list) })
+    assert d.peers.len() == 2
+    assert d.peers[0].name == "Phone" && !d.peers[0].on && !d.peers[0].here
+    assert d.peers[1].name == "Mac" && d.peers[1].on && d.peers[1].here
+    d.apply(Frame { command: 0xE00E, payload: [1, 1, 2, 3, 4, 5, 6, 0] })
+    assert d.peers[0].on
+    d.apply(Frame { command: 0x4028, payload: owned(list) })
+    assert d.peers.len() == 2 && !d.peers[0].on
+}

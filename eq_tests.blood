@@ -1,0 +1,39 @@
+namespace overtone.eq
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+test "a band lifts its own pitch by its gain and leaves far ones alone" {
+    let one = [Filter { gain: 6.0, hertz: 1000.0 }]
+    assert near(response(one, false, 1000.0), 6.0)
+    assert near(response(one, false, 20.0), 0.0) && near(response(one, false, 20000.0), 0.0)
+    assert response(one, false, 1500.0) > 2.0
+    assert response(one, true, 1000.0) == 0.0
+    let narrow = [Filter { gain: -6.0, hertz: 1000.0, q: 8.0 }]
+    assert near(response(narrow, false, 1000.0), -6.0) && response(narrow, false, 1500.0) > -0.5
+}
+
+test "bands stay within what the headphones take" {
+    let f = tidy(Filter { gain: 9.2, hertz: 31000.0, q: 0.0 }, LOWEST, HIGHEST)
+    assert f == Filter { gain: 6.0, hertz: 20000.0, q: 0.1 }
+    assert tidy(Filter { gain: -0.7, hertz: 413.0, q: 1.04 }, LOWEST, HIGHEST) == Filter { gain: -0.5, hertz: 410.0 }
+    // A model without a second driver keeps its fixed places.
+    let fixed = Vec.filled<Filter>(8, Filter {})
+    let (low, high) = limits(fixed.view_of(), 1)
+    assert low == 100.0 && high == 199.0
+    assert !can_add(fixed.view_of(), false) && !can_drop(fixed.view_of(), false)
+}
+
+test "a new band lands in the widest gap, in order, up to the limit" {
+    let all: Vec<Filter> = [Filter { hertz: 110.0 }, Filter { hertz: 2800.0 }, Filter { hertz: 8000.0, second: true }]
+    assert add(mut all, false) == 1
+    assert all[1].hertz == 550.0 || all[1].hertz == 560.0
+    while can_add(all.view_of(), false) { let _ = add(mut all, false) }
+    while can_add(all.view_of(), true) { let _ = add(mut all, true) }
+    assert count(all.view_of(), false) == 8 && count(all.view_of(), true) == 4
+    for i in 1..all.len() { assert all[i].second && !all[i - 1].second || all[i].hertz >= all[i - 1].hertz }
+    for f in all { if f.second { assert f.hertz >= 5000.0 && f.hertz <= 15000.0 } else { assert f.hertz >= LOWEST } }
+}
+
+test "pitch and place undo each other" {
+    for hertz in [20.0f32, 440.0, 20000.0] { assert std.f32.abs(pitch(place(hertz, LOWEST, HIGHEST), LOWEST, HIGHEST) / hertz - 1.0) < 0.001 }
+}

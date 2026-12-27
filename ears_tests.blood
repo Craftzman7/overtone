@@ -1,0 +1,64 @@
+namespace overtone.ears
+
+/// An ear after a second of a pure tone, in 30 pieces.
+fn after(hertz: f32, volume: f32) -> Ear {
+    let e = Ear {}
+    let i: u64 = 0
+    for _ in 0..30u64 {
+        let part = Vec.with_capacity<f32>(1600)
+        for _ in 0..1600u64 {
+            part.push(volume * std.f32.sin(6.2831855 * hertz * (i % 48000).to_f32() / 48000.0))
+            i += 1
+        }
+        e.hear(part.view_of(), 48000.0)
+    }
+    e
+}
+
+test "each part answers to its own range" {
+    let low = after(60.0, 0.5)
+    assert low.bass > 0.9 && low.mid < 0.3 && low.treble < 0.1
+    let middle = after(800.0, 0.5)
+    assert middle.mid > 0.9 && middle.bass < 0.3 && middle.treble < 0.5
+    let high = after(9000.0, 0.5)
+    assert high.treble > 0.9 && high.mid < 0.3 && high.bass < 0.1
+}
+
+test "quiet music moves the picture as much as loud music" {
+    assert std.f32.abs(after(60.0, 0.02).bass - after(60.0, 0.9).bass) < 0.05
+}
+
+test "silence settles to nothing and does not count as hearing" {
+    let e = Ear {}
+    let quiet = Vec.filled<f32>(1600, 0.0)
+    e.hear(quiet.view_of(), 48000.0)
+    assert !e.heard
+    e = after(60.0, 0.5)
+    assert e.heard
+    for _ in 0..60u64 { e.hear(quiet.view_of(), 48000.0) }
+    assert e.bass < 0.01 && e.mid < 0.01 && e.treble < 0.01
+    // Paused: no samples at all.
+    e.hear([], 0.0)
+    assert e.bass < 0.01
+}
+
+test "a broken sample does not stick" {
+    let e = Ear {}
+    let bad = Vec.filled<f32>(100, std.f32.sqrt(-1.0))
+    e.hear(bad.view_of(), 48000.0)
+    assert e.bass == 0.0
+    let tone: Vec<f32> = []
+    for i in 0..1600u64 { tone.push(0.5 * std.f32.sin(0.00785 * i.to_f32())) }
+    e.hear(tone.view_of(), 48000.0)
+    assert e.bass > 0.5
+}
+
+test "a call-quality sample rate stays stable" {
+    let e = Ear {}
+    for _ in 0..50u64 {
+        let part: Vec<f32> = []
+        for i in 0..300u64 { part.push(if i % 2 == 0 { 0.8 } else { -0.8 }) }
+        e.hear(part.view_of(), 8000.0)
+        assert e.treble <= 1.0 && e.treble > 0.0
+    }
+}

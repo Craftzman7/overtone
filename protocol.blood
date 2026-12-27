@@ -1,0 +1,298 @@
+/// The headphones' wire format, with no I/O: frames out, frames in, and the device state they describe.
+///
+/// A frame is `55 60 01 | command u16 | length u16 | sequence u8 | payload | crc16`, little-endian.
+/// Replies leave the CRC off.
+namespace overtone.protocol
+
+pub const GET_BATTERY: u16 = 0xC007
+pub const GET_WORN: u16 = 0xC00A
+pub const GET_WEAR: u16 = 0xC00E
+pub const GET_BUTTONS: u16 = 0xC018
+pub const GET_NOISE: u16 = 0xC01E
+pub const GET_EQ: u16 = 0xC01F
+pub const GET_DUAL: u16 = 0xC027
+pub const GET_PEERS: u16 = 0xC028
+pub const GET_LOW_LAG: u16 = 0xC041
+pub const GET_FIRMWARE: u16 = 0xC042
+pub const GET_BANDS: u16 = 0xC044
+pub const GET_ADVANCED: u16 = 0xC04C
+pub const GET_FILTERS: u16 = 0xC04D
+pub const GET_SPATIAL: u16 = 0xC04F
+pub const GET_SECOND: u16 = 0xC06C
+pub const GET_SECOND_FILTERS: u16 = 0xC06D
+
+pub const SET_RING: u16 = 0xF002
+pub const SET_BUTTON: u16 = 0xF003
+pub const SET_WEAR: u16 = 0xF004
+pub const SET_NOISE: u16 = 0xF00F
+pub const SET_EQ: u16 = 0xF010
+pub const SET_DUAL: u16 = 0xF01A
+pub const SET_PEER: u16 = 0xF01B
+pub const SET_LOW_LAG: u16 = 0xF040
+pub const SET_BANDS: u16 = 0xF041
+pub const SET_ADVANCED: u16 = 0xF04F
+/// Also switches the advanced profile on.
+pub const SET_FILTERS: u16 = 0xF050
+pub const SET_SPATIAL: u16 = 0xF052
+pub const SET_SECOND: u16 = 0xF06C
+pub const SET_SECOND_FILTERS: u16 = 0xF06D
+
+pub const NOISE_HIGH: u8 = 1
+pub const NOISE_OFF: u8 = 5
+pub const NOISE_TRANSPARENT: u8 = 7
+pub const EQ_CUSTOM: u8 = 5
+
+/// The code for headphones as a single unit, where earbuds have left, right and case.
+pub const UNIT: u8 = 6
+
+const HEADER: u64 = 8
+
+/// What one physical control does. `gesture` is 1 for a press and 7 for a hold.
+@derive(Copy, Eq)
+pub struct Button {
+    pub control: u8
+    pub gesture: u8
+    pub action: u8
+}
+
+/// A device the headphones are paired with.
+pub struct Peer {
+    pub id: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    pub name: str = ""
+    /// The one asking: this Mac.
+    pub here: bool = false
+    pub on: bool = false
+}
+
+/// Everything the headphones have reported. `.None` means they have not said, or lack the feature.
+pub struct Device {
+    pub battery: Option<u8> = .None
+    pub charging: bool = false
+    pub noise: Option<u8> = .None
+    /// The cancelling strength to return to from Transparency or Off.
+    pub strength: u8 = NOISE_HIGH
+    pub eq: Option<u8> = .None
+    pub advanced: bool = false
+    /// Bass, mid and treble gain in dB.
+    pub bands: [i64; 3] = [0, 0, 0]
+    /// 0 off, 1 fixed, 2 head tracking.
+    pub spatial: Option<u8> = .None
+    /// Whether wear detection is switched on.
+    pub wear: Option<bool> = .None
+    /// Whether someone has them on right now.
+    pub worn: Option<bool> = .None
+    pub low_lag: Option<bool> = .None
+    pub dual: Option<bool> = .None
+    pub peers: Vec<Peer> = []
+    /// The saved advanced profile: the main set, then the second driver's.
+    pub filters: Vec<overtone.eq.Filter> = []
+    /// Whether the second driver follows its own set.
+    pub second: bool = true
+    pub buttons: Vec<Button> = []
+    pub firmware: str = ""
+}
+
+pub struct Frame {
+    pub command: u16
+    pub payload: Vec<u8>
+}
+
+/// CRC-16/MODBUS.
+fn crc16(bytes: [u8]) -> u16 {
+    let crc: u16 = 0xFFFF
+    for b in bytes {
+        crc = crc ^ b.to_u16()
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xA001 } else { crc >> 1 }
+        }
+    }
+    crc
+}
+
+pub fn encode(command: u16, seq: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x55\x60\x01")
+    out.push_u16_le(command)
+    out.push_u16_le(payload.len().to_u16())
+    out.push_byte(seq)
+    out.push_bytes(payload)
+    out.push_u16_le(crc16(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn u16_at(b: [u8], i: u64) -> u16 {
+    b[i].to_u16() | (b[i + 1].to_u16() << 8)
+}
+
+/// Reads one frame, or `.None` when it is not ours, is cut short or fails its CRC.
+pub fn decode(b: [u8]) -> Option<Frame> {
+    if b.len() < HEADER || b[0] != 0x55 { return .None }
+    let end = HEADER + u16_at(b, 5).to_u64()
+    if b.len() < end { return .None }
+    if b.len() >= end + 2 && u16_at(b, end) != crc16(b[0..end]) { return .None }
+    let payload: Vec<u8> = []
+    for x in b[HEADER..end] { payload.push(x) }
+    .Some(Frame { command: u16_at(b, 3), payload })
+}
+
+fn f32_at(b: [u8], i: u64) -> f32 {
+    std.f32.from_bits(u16_at(b, i).to_u32() | (u16_at(b, i + 2).to_u32() << 16))
+}
+
+fn id_at(b: [u8], i: u64) -> [u8; 6] { [b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5]] }
+
+/// Pages, this page and a count, then (flags, address, name length, name) for each paired device.
+fn Device.take_peers(mut d: Device, p: [u8]) {
+    if p.len() < 3 { return }
+    if p[1] == 0 { d.peers.clear() }
+    let at: u64 = 3
+    for _ in 0..p[2] {
+        if at + 8 > p.len() { return }
+        // The top bit marks a name that was cut short.
+        let end = at + 8 + (p[at + 7] & 0x7F).to_u64()
+        if end > p.len() { return }
+        let name = std.text.from_utf8_slice(p[at + 8..end]) ?? "unnamed device"
+        d.peers.push(Peer { id: id_at(p, at + 1), name, here: p[at] & 0xF0 != 0, on: p[at] & 0x0F != 0 })
+        at = end
+    }
+}
+
+/// A profile number, a band count and the total gain, then (filter, gain, frequency, q) for each
+/// band. What follows is left over from the firmware's memory. A set with a senseless value in it
+/// is ignored whole, so it can never be edited and sent back.
+fn Device.take_filters(mut d: Device, p: [u8], second: bool) {
+    if p.len() < 6 { return }
+    let count = p[1].to_u64()
+    if count == 0 || count > 8 || p.len() < 6 + count * 13 { return }
+    let set: Vec<overtone.eq.Filter> = []
+    for i in 0..count {
+        let at = 6 + i * 13
+        let f = overtone.eq.Filter { kind: p[at], gain: f32_at(p, at + 1), hertz: f32_at(p, at + 5), q: f32_at(p, at + 9), second }
+        if !(f.gain >= -24.0 && f.gain <= 24.0 && f.hertz >= 1.0 && f.hertz <= 24000.0 && f.q >= 0.01 && f.q <= 100.0) { return }
+        set.push(f)
+    }
+    let all: Vec<overtone.eq.Filter> = []
+    for f in if second { d.filters.view_of() } else { set.view_of() } { if !f.second { all.push(f) } }
+    for f in if second { set.view_of() } else { d.filters.view_of() } { if f.second { all.push(f) } }
+    d.filters = move all
+}
+
+/// Folds one report into `d`. Unknown commands and short payloads change nothing.
+pub fn Device.apply(mut d: Device, f: Frame) {
+    let p = f.payload.view_of()
+    let n = p.len()
+    if n == 0 { return }
+    match f.command {
+        0x4007 | 0xE001 => {
+            // A count, then (unit, level) pairs; the level's top bit means charging.
+            for i in 0..(n - 1) / 2 {
+                if p[1 + i * 2] == UNIT {
+                    let raw = p[2 + i * 2]
+                    d.battery = .Some(raw & 0x7F)
+                    d.charging = raw & 0x80 != 0
+                }
+            }
+        }
+        0x401E | 0xE003 | 0x6003 => {
+            // (kind, value, 0) triples: kind 1 is the mode in use, kind 2 the remembered strength.
+            for i in 0..n / 3 {
+                let value = p[i * 3 + 1]
+                if p[i * 3] == 1 { d.noise = .Some(value) }
+                if value >= 1 && value <= 4 { d.strength = value }
+            }
+        }
+        0x401F => d.eq = .Some(p[0])
+        0x404C => d.advanced = p[0] == 1
+        0x404D => d.take_filters(p, false)
+        0x406D => d.take_filters(p, true)
+        0x406C => d.second = p[0] == 1
+        0x4028 => d.take_peers(p)
+        0xE00E => if n >= 7 {
+            for i in 0..d.peers.len() { if d.peers[i].id == id_at(p, 1) { d.peers[i].on = p[0] == 1 } }
+        }
+        0x4044 => {
+            // A band count and total gain, then (filter, gain, frequency, q) for each band.
+            for i in 0..std.num.min<u64>(p[0].to_u64(), 3) {
+                let at = 5 + i * 13
+                if at + 13 > n { return }
+                let gain = f32_at(p, at + 1)
+                let slot: u64 = match p[at] { 0 => 0, 1 => 1, 2 => 2, _ => return }
+                if std.f32.is_finite(gain) {
+                    d.bands[slot] = std.num.clamp<f32>(std.f32.round(gain), -6.0, 6.0).to_i64()
+                }
+            }
+        }
+        0x404F => if n >= 2 { d.spatial = .Some(if p[0] == 0 { 0 } else if p[1] == 0 { 1 } else { 2 }) }
+        0x400A => {
+            // A count, then (unit, flags) pairs. Seen on the Headphone (1) Pro: 8C worn, 8A then 82 taken off.
+            for i in 0..(n - 1) / 2 {
+                if p[1 + i * 2] == UNIT { d.worn = .Some(p[2 + i * 2] & 4 != 0) }
+            }
+        }
+        0x400E => {
+            // A count, then (setting, on) pairs; wear detection is setting 1.
+            for i in 0..(n - 1) / 2 {
+                if p[1 + i * 2] == 1 { d.wear = .Some(p[2 + i * 2] == 1) }
+            }
+        }
+        0x4041 => d.low_lag = .Some(p[0] == 1)
+        0x4027 | 0xE006 => d.dual = .Some(p[0] == 1)
+        0x4018 => {
+            // A count, then (unit, control, gesture, action) for each control.
+            d.buttons = []
+            for i in 0..(n - 1) / 4 {
+                let at = 1 + i * 4
+                d.buttons.push(Button { control: p[at + 1], gesture: p[at + 2], action: p[at + 3] })
+            }
+        }
+        0x4042 => d.firmware = std.text.from_utf8_slice(p) ?? ""
+        _ => {}
+    }
+}
+
+fn push_f32(mut out: std.bytes.Bytes, x: f32) {
+    out.push_u32_le(std.f32.to_bits(x))
+}
+
+/// One set of the advanced profile. The total gain drops by the largest boost in either set, in
+/// whole dB, so both drivers stay in balance.
+pub fn filter_payload(all: [overtone.eq.Filter], second: bool) -> Vec<u8> {
+    let boost: f32 = 0.0
+    for f in all { boost = std.num.max<f32>(boost, f.gain) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(overtone.eq.count(all, second).to_u8())
+    push_f32(mut out, 0.0 - std.f32.floor(boost))
+    for f in all {
+        if f.second != second { continue }
+        out.push_byte(f.kind)
+        push_f32(mut out, f.gain)
+        push_f32(mut out, f.hertz)
+        push_f32(mut out, f.q)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The three-band EQ as filters: a 980 Hz peak, a 3.5 kHz high shelf and a 140 Hz low shelf.
+/// Total gain drops by the largest boost so the result cannot clip.
+pub fn band_payload(bands: [i64; 3]) -> Vec<u8> {
+    let boost: i64 = 0
+    for g in bands { boost = std.num.max<i64>(boost, g) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(3)
+    push_f32(mut out, (0 - boost).to_f32())
+    let filters: [(u8, i64, f32, f32); 3] = [
+        (1, bands[1], 980.0, 0.7),
+        (2, bands[2], 3500.0, 1.0),
+        (0, bands[0], 140.0, 0.8),
+    ]
+    for f in filters {
+        out.push_byte(f.0)
+        push_f32(mut out, f.1.to_f32())
+        push_f32(mut out, f.2)
+        push_f32(mut out, f.3)
+    }
+    // The firmware expects the payload padded to 53 bytes.
+    while out.len() < 53 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}

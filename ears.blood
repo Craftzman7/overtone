@@ -1,0 +1,71 @@
+/// Listens to what this Mac is playing. `mac/tap.m` moves the samples, this file measures them.
+namespace overtone.ears
+
+pub extern service Tap {
+    fn listen(on: i32) = "ot_tap_listen"
+    fn read(mut buf: [f32]) -> u64 = "ot_tap_read"
+    fn rate() -> f32 = "ot_tap_rate"
+}
+
+/// Splits sound in two at one pitch, 12 dB an octave either side.
+@derive(Copy)
+struct Split { low: f32 = 0.0, band: f32 = 0.0 }
+
+/// How strong the bass, mid and treble are right now, from 0 to 1 against the loudest of late,
+/// so quiet music moves the picture as much as loud music.
+@derive(Copy)
+pub struct Ear {
+    pub bass: f32 = 0.0
+    pub mid: f32 = 0.0
+    pub treble: f32 = 0.0
+    /// Any sound at all has come through. macOS sends pure silence until the user allows listening.
+    pub heard: bool = false
+    under: Split = Split {}
+    above: Split = Split {}
+    loudest: f32 = 0.0
+}
+
+/// The filter setting for a pitch. Held below the point where the filter stops being stable.
+fn tuned(hertz: f32, rate: f32) -> f32 {
+    std.num.min<f32>(2.0 * std.f32.sin(3.1415927 * hertz / std.num.max<f32>(rate, 8000.0)), 0.9)
+}
+
+/// Returns the high side; the low side is left in `s.low`.
+fn Split.feed(mut s: Split, x: f32, f: f32) -> f32 {
+    s.low += f * s.band
+    let high = x - s.low - 1.414 * s.band
+    s.band += f * high
+    high
+}
+
+/// Rises almost at once and falls away over a few frames.
+fn follow(from: f32, to: f32) -> f32 { if to > from { from + (to - from) * 0.7 } else { from + (to - from) * 0.22 } }
+
+/// Takes in the samples that came since the last picture.
+pub fn Ear.hear(mut e: Ear, samples: [f32], rate: f32) {
+    let under = tuned(220.0, rate)
+    let above = tuned(2500.0, rate)
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for x in samples {
+        if x != 0.0 { e.heard = true }
+        let rest = e.under.feed(x, under)
+        let high = e.above.feed(rest, above)
+        sum[0] += e.under.low * e.under.low
+        sum[1] += e.above.low * e.above.low
+        sum[2] += high * high
+    }
+    let total = sum[0] + sum[1] + sum[2]
+    // One bad sample would otherwise stay in the filters for good.
+    if !(total < 1000000.0) { e = Ear { heard: e.heard }; return }
+    let n = std.num.max<f32>(samples.len().to_f32(), 1.0)
+    // Music carries less power the higher it goes, so each part is weighed up to match.
+    let bass = std.f32.sqrt(sum[0] / n)
+    let mid = std.f32.sqrt(sum[1] / n) * 1.5
+    let treble = std.f32.sqrt(sum[2] / n) * 3.5
+    let peak = std.num.max<f32>(bass, std.num.max<f32>(mid, treble))
+    // Forgotten slowly, over some seconds. The floor keeps faint hiss from filling the picture.
+    e.loudest = std.num.max<f32>(std.num.max<f32>(peak, e.loudest * 0.995), 0.003)
+    e.bass = follow(e.bass, bass / e.loudest)
+    e.mid = follow(e.mid, mid / e.loudest)
+    e.treble = follow(e.treble, treble / e.loudest)
+}

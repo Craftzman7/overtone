@@ -1,0 +1,100 @@
+/// The advanced EQ: a handful of filters, each lifting or lowering the sound around one pitch.
+namespace overtone.eq
+
+/// One band. `second` puts it on the Headphone (1) Pro's extra driver, which has its own set.
+@derive(Copy, Eq)
+pub struct Filter {
+    pub kind: u8 = 1
+    pub gain: f32 = 0.0
+    pub hertz: f32 = 1000.0
+    pub q: f32 = 1.0
+    pub second: bool = false
+}
+
+pub const GAIN: f32 = 6.0
+pub const LOWEST: f32 = 20.0
+pub const HIGHEST: f32 = 20000.0
+
+/// Where each of the eight bands may sit on models with a fixed set.
+const FIXED: [(f32, f32); 8] = [
+    (20.0, 99.0), (100.0, 199.0), (200.0, 399.0), (400.0, 999.0),
+    (1000.0, 2999.0), (3000.0, 5999.0), (6000.0, 11999.0), (12000.0, 20000.0),
+]
+
+/// Models with a second driver take any number of bands, up to a limit, at any pitch.
+pub fn flexible(all: [Filter]) -> bool {
+    for f in all { if f.second { return true } }
+    false
+}
+
+pub fn count(all: [Filter], second: bool) -> u64 {
+    let n: u64 = 0
+    for f in all { if f.second == second { n += 1 } }
+    n
+}
+
+pub fn can_add(all: [Filter], second: bool) -> bool { flexible(all) && count(all, second) < if second { 4 } else { 8 } }
+pub fn can_drop(all: [Filter], second: bool) -> bool { flexible(all) && count(all, second) > 1 }
+
+/// The lowest and highest pitch band `i` may have.
+pub fn limits(all: [Filter], i: u64) -> (f32, f32) {
+    if all[i].second { return (5000.0, 15000.0) }
+    if flexible(all) || i >= 8 { (LOWEST, HIGHEST) } else { FIXED[i] }
+}
+
+/// Brings a band within what the headphones take, in steps that read well.
+pub fn tidy(f: Filter, low: f32, high: f32) -> Filter {
+    let hertz = std.num.clamp<f32>(f.hertz, low, high)
+    let step: f32 = if hertz < 100.0 { 1.0 } else if hertz < 1000.0 { 10.0 } else { 100.0 }
+    Filter {
+        gain: std.num.clamp<f32>(std.f32.round(f.gain * 2.0) / 2.0, -GAIN, GAIN)
+        hertz: std.num.clamp<f32>(std.f32.round(hertz / step) * step, low, high)
+        q: std.num.clamp<f32>(std.f32.round(f.q * 10.0) / 10.0, 0.1, 10.0)
+        ..f
+    }
+}
+
+/// Where a pitch sits between the lowest and the highest, from 0 to 1, the way ears hear it.
+pub fn place(hertz: f32, low: f32, high: f32) -> f32 { std.f32.ln(hertz / low) / std.f32.ln(high / low) }
+pub fn pitch(at: f32, low: f32, high: f32) -> f32 { low * std.f32.exp(at * std.f32.ln(high / low)) }
+
+/// The gain in dB one set of bands gives at a pitch.
+pub fn response(all: [Filter], second: bool, hertz: f32) -> f32 {
+    let total: f32 = 0.0
+    for f in all {
+        if f.second != second { continue }
+        let x = hertz / f.hertz
+        let a = std.f32.exp(f.gain * 0.05756463)
+        let gap = (1.0 - x * x) * (1.0 - x * x)
+        let up = a * x / f.q
+        let down = x / (a * f.q)
+        total += 4.3429448 * std.f32.ln((gap + up * up) / (gap + down * down))
+    }
+    total
+}
+
+/// Adds a flat band in the widest gap of a set, keeps the set in order of pitch, and returns the
+/// new band's place in `all`.
+pub fn add(mut all: Vec<Filter>, second: bool) -> u64 {
+    let (low, high): (f32, f32) = if second { (5000.0, 15000.0) } else { (LOWEST, HIGHEST) }
+    let edges: Vec<f32> = [low, high]
+    for f in all { if f.second == second { edges.push(std.num.clamp<f32>(f.hertz, low, high)) } }
+    edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let hertz = low
+    let widest: f32 = 1.0
+    for i in 1..edges.len() {
+        let ratio = edges[i] / edges[i - 1]
+        if ratio > widest { widest = ratio; hertz = std.f32.sqrt(edges[i] * edges[i - 1]) }
+    }
+    let new = tidy(Filter { hertz, second }, low, high)
+    all.push(new)
+    // The main set first, then by pitch.
+    let rank = 100000.0f32
+    all.sort_by { a, b =>
+        let x = a.hertz + if a.second { rank } else { 0.0 }
+        let y = b.hertz + if b.second { rank } else { 0.0 }
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    for i in 0..all.len() { if all[i] == new { return i } }
+    0
+}

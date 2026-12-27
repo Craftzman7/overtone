@@ -1,0 +1,122 @@
+/// Opens the window and joins it to the Bluetooth link.
+namespace overtone
+
+/// Reads whatever the link has: a new state first, then every waiting report.
+fn wake(mut s: overtone.app.State) needs { overtone.link.Bt } {
+    overtone.link.Bt.drain()
+    let now = overtone.link.state()
+    if now != s.link {
+        s.link = now
+        if now is .Ready { s.connected(overtone.link.name()) } else { s.outbox.clear() }
+    }
+    while overtone.link.next() is .Some(f) { s.receive(f) }
+}
+
+fn hear(mut s: overtone.app.State) needs { overtone.ears.Tap } {
+    let buf = Vec.filled<f32>(4096, 0.0)
+    let n = overtone.ears.Tap.read(mut buf)
+    s.ear.hear(buf.view_of()[0..n], overtone.ears.Tap.rate())
+}
+
+fn pump(mut s: overtone.app.State) needs { overtone.link.Bt } {
+    if s.outbox.is_empty() { return }
+    let _ = overtone.link.Bt.send(s.outbox[0].view_of())
+    let _ = s.outbox.remove(0) ?? []
+}
+
+extern service Desk {
+    fn covered() -> i32 = "ot_covered"
+    fn recall_music() -> i32 = "ot_recall_music"
+    fn remember_music(on: i32) = "ot_remember_music"
+}
+
+/// Uploads whatever changed in the picture. The upload is seen from the next frame on.
+fn paint(mut r: ui.app.Runner<ui.app.Main, overtone.app.Msg>, mut s: overtone.app.State, mut stage: overtone.figure.Stage) needs { ui.WindowHost } {
+    if s.covered || s.tuning { return }
+    let fresh = stage.paint(s.look)
+    if !fresh.picture && !fresh.wave { return }
+    let .Some(picture) = ui.ExternalSlot.new(overtone.view.PICTURE) else { return }
+    let .Some(wave) = ui.ExternalSlot.new(overtone.view.WAVE) else { return }
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        s.still = w.has_cap(ui.CAP_REDUCE_MOTION)
+        if fresh.picture { let _ = w.upload_external(picture, stage.pixels.view_of(), overtone.figure.PIXEL_W, overtone.figure.PIXEL_H, .Rgba8) }
+        if fresh.wave { let _ = w.upload_external(wave, stage.wave.view_of(), overtone.figure.WAVE_W, overtone.figure.PIXEL_H, .Rgba8) }
+    }
+    if !s.moving() { r.invalidate(ui.app.MAIN) }
+}
+
+/// Exits 2 when the window or the Bluetooth link cannot be opened.
+pub fn main() -> u8 {
+    provide { ui.WindowHost, overtone.link.Bt, overtone.ears.Tap, Desk, std.sys.Clock.Live } {
+        let fd = overtone.link.Bt.start()
+        if fd < 0 { return 2 }
+        run(overtone.app.State { music: Desk.recall_music() != 0 }, fd)
+    }
+}
+
+/// Runs the window until it closes, listening for Bluetooth news on `fd`.
+pub fn run(move s: overtone.app.State, fd: i32) -> u8 needs { ui.WindowHost, overtone.link.Bt, overtone.ears.Tap, Desk, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, overtone.app.Msg>()
+    defer r.close()
+    // The bundle registers these with macOS; without it the system face stands in.
+    r.font(overtone.view.FACE_TEXT, "OpenMonoKinky-Regular")
+    r.font(overtone.view.FACE_HEAD, "OpenMonoKinky-CondensedMedium")
+    r.font(overtone.view.FACE_LARGE, "OpenMonoKinky-Light")
+    let stage = overtone.figure.Stage.new()
+    let tapped = false
+    while r.next(
+        mut s,
+        |s, mut sh| {
+            sh.window_with(ui.app.MAIN, "Overtone", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size.new(480.0, 820.0), min: .Some(ui.app.Size.new(440.0, 520.0)) }
+            })
+            sh.on_change { info => .Focus(info.focused) }
+            sh.fd(fd, .Wake)
+            if s.moving() { sh.every("frame", std.time.millis(s.pace()), .Frame) }
+            if !s.outbox.is_empty() { sh.every("pump", std.time.millis(60), .Pump) }
+            if s.unsent { sh.every("settle", std.time.millis(250), .Settle) }
+            if s.joining is .Some(_) { sh.every("look", std.time.seconds(2), .Look) }
+            if s.link is .Ready { sh.every("battery", std.time.seconds(60), .PollBattery) }
+            // The headphones only hint at this (see `State.receive`), so ask while someone can see the answer.
+            if s.link is .Ready && !s.covered && !(s.device.worn is .None) { sh.every("worn", std.time.millis(if s.asks > 0 { 250 } else { 2000 }), .PollWorn) }
+        },
+        |_, s, mut v| overtone.view.draw(s, mut v),
+        |mut s, move msg, mut _cmds| {
+            match msg {
+                .Wake => wake(mut s)
+                .Pump => pump(mut s)
+                .Frame => {
+                    s.covered = Desk.covered() != 0
+                    if s.listening() { hear(mut s) }
+                    s.act(msg)
+                }
+                .Music(on) => {
+                    Desk.remember_music(if on { 1 } else { 0 })
+                    s.act(msg)
+                }
+                _ => s.act(msg)
+            }
+        },
+    ) {
+        paint(mut r, mut s, mut stage)
+        if s.listening() != tapped || s.retry {
+            tapped = s.listening()
+            s.retry = false
+            overtone.ears.Tap.listen(if tapped { 1 } else { 0 })
+        }
+    }
+    if r.open_error_count() > 0 { return 2 }
+    // Never leave the headphones ringing with no window to stop them from.
+    let ringing = s.ring is .Ringing
+    if ringing { s.act(.Find(.Quiet)) }
+    // Nor lose the last edit to the EQ.
+    let edited = s.unsent
+    s.act(.Settle)
+    if ringing || edited {
+        while !s.outbox.is_empty() {
+            pump(mut s)
+            std.sys.Clock.sleep(std.time.millis(60))
+        }
+    }
+    0
+}

@@ -1,0 +1,656 @@
+/// The window: the headphones, their battery and noise control, and tabs for everything else.
+namespace overtone.view
+
+const GROUND: u32 = 0x0a0a0a
+const RAISED: u32 = 0x171515
+const RULE: u32 = 0x262626
+const INK: u32 = 0xf2f2f2
+const MUTED: u32 = 0xa2a2a2
+const RED: u32 = 0xdc1f3a
+/// Red small enough to read as text needs to be lighter.
+const RED_INK: u32 = 0xff4f66
+
+/// OpenMono, registered by `overtone.main`.
+pub const FACE_TEXT: u8 = 16
+pub const FACE_HEAD: u8 = 17
+pub const FACE_LARGE: u8 = 18
+
+/// The external image slots the headphones and the wave over them are uploaded to.
+pub const PICTURE: u32 = 1
+pub const WAVE: u32 = 2
+
+const MARGIN: f32 = 28.0
+const RAIL: f32 = 104.0
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn say(mut v: ui.View<overtone.app.Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+    v.text(key, text, st)
+}
+
+/// Text that may need more than one line. A page that scrolls only makes room for the extra lines
+/// when it is told the width.
+fn passage(mut v: ui.View<overtone.app.Msg>, key: str, text: str) {
+    let width = v.width() - MARGIN * 2.0
+    let st = v.style(ui.Style { font: ui.Font { line_height: 20.0, ..ui.Font.sized(13.5, FACE_TEXT) }, color: .Some(rgb(MUTED)) })
+    v.text_box(key, text, .Fixed { pt: width }, .Hug, st)
+}
+
+fn heading(mut v: ui.View<overtone.app.Msg>, text: str) {
+    say(mut v, "heading", text, 15.0, FACE_HEAD, INK)
+    v.describe_heading()
+}
+
+/// A bar laid down like a marker pen: a few passes that do not quite line up at the ends.
+fn marker(mut c: ui.canvas.Ctx, r: ui.Rect, ink: ui.Color) {
+    let ends: [f32; 12] = [1.5, 0.0, 2.2, 0.6, 0.0, 1.8, 0.4, 0.0, 1.2, 2.4, 0.8, 1.6]
+    let passes = std.num.clamp<f32>(std.f32.floor(r.h / 2.0), 2.0, 12.0)
+    let step = r.h / passes
+    for i in 0..passes.to_u64() {
+        let y = r.y + step * (i.to_f32() + 0.5)
+        let a = ui.canvas.Pt { x: r.x + ends[i % 12], y }
+        let b = ui.canvas.Pt { x: r.x + r.w - ends[(i + 5) % 12], y }
+        c.line(a, b, ui.canvas.StrokeStyle { width: step + 0.6, ink })
+    }
+}
+
+/// Fine diagonal lines: the empty part of a gauge.
+fn hatch(mut c: ui.canvas.Ctx, r: ui.Rect, ink: ui.Color) {
+    if r.w <= 0.0 { return }
+    c.set_clip(r)
+    let x = r.x - r.h
+    while x < r.x + r.w {
+        c.line(ui.canvas.Pt { x, y: r.y + r.h }, ui.canvas.Pt { x: x + r.h, y: r.y }, ui.canvas.StrokeStyle { width: 1.0, ink })
+        x += 4.0
+    }
+    c.clear_clip()
+}
+
+/// Whole points, with room to spare, so a word never wraps.
+fn tab_width(mut v: ui.View<overtone.app.Msg>, label: str) -> f32 {
+    std.f32.ceil(v.measure_text(label, ui.Font.sized(14.0, FACE_HEAD))) + 1.0
+}
+
+/// Words side by side with a red stroke under the chosen one.
+fn tabs(mut v: ui.View<overtone.app.Msg>, key: str, gap: f32, labels: [str], at: Option<u64>, pick: |u64| -> overtone.app.Msg) {
+    let font = ui.Font.aligned(14.0, FACE_HEAD, .Center)
+    let left: f32 = 0.0
+    let under: f32 = 0.0
+    let wide: f32 = 0.0
+    for i in 0..labels.len() {
+        let w = tab_width(mut v, labels[i])
+        if at == .Some(i) { under = left; wide = w }
+        left += w + gap
+    }
+    v.stack(key, ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let x = v.spring("x", under, motion.SNAP)
+        let w = v.spring("w", wide, motion.SNAP)
+        v.canvas("mark", ui.Size { w: left + gap, h: 32.0 }) { mut c, _t =>
+            if w > 1.0 { marker(mut c, ui.Rect.new(x, 27.0, w, 3.0), rgb(RED)) }
+        }
+        v.decorative()
+        v.row("items", ui.Box { h: .Fill, gap }) { mut v =>
+            for i in 0..labels.len() {
+                let id = v.scope_id().child(labels[i])
+                let on = at == .Some(i)
+                let ink = if on || v.is_hovered(id) { INK } else { MUTED }
+                let st = v.style(ui.Style { font, color: .Some(rgb(ink)), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 6.0), radius: 2.0, focus_for: id })
+                let own = tab_width(mut v, labels[i])
+                v.button_box(labels[i], labels[i], .Fixed { pt: own }, .Fill, st, pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// A list of choices, two to a row, with a red arrow at the chosen one.
+fn choice(mut v: ui.View<overtone.app.Msg>, key: str, labels: [str], at: Option<u64>, pick: |u64| -> overtone.app.Msg) {
+    v.grid(key, ui.Box { gap: 2.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for i in 0..labels.len() {
+            let on = at == .Some(i)
+            v.stack("slot-${i}", ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                let id = v.scope_id().child(labels[i])
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(13.5, FACE_TEXT)
+                    color: .Some(rgb(if on || v.is_hovered(id) { INK } else { MUTED }))
+                    bg: .Some(ui.Color.clear())
+                    pad: ui.Insets { left: 16.0, top: 5.0, right: 0.0, bottom: 5.0 }
+                    radius: 2.0
+                })
+                v.button_box(labels[i], labels[i], .Fill, .Fill, st, pick(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                if on {
+                    v.canvas("arrow", ui.Size { w: 12.0, h: 28.0 }) { mut c, _t =>
+                        c.tri_solid(ui.canvas.Pt { x: 1.0, y: 9.5 }, ui.canvas.Pt { x: 1.0, y: 18.5 }, ui.canvas.Pt { x: 8.0, y: 14.0 }, rgb(RED), 0)
+                    }
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+/// A word on a stroke of red marker. With a message it is a button.
+fn stamp(mut v: ui.View<overtone.app.Msg>, label: str, send: Option<overtone.app.Msg>) {
+    let font = ui.Font.aligned(14.0, FACE_HEAD, .Center)
+    let w = v.measure_text(label, font) + 18.0
+    let h: f32 = if send is .Some(_) { 32.0 } else { 20.0 }
+    v.stack("stamp-$label", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.canvas("ink", ui.Size { w, h }) { mut c, _t => marker(mut c, ui.Rect.new(0.0, 1.0, w, h - 2.0), rgb(RED)) }
+        v.decorative()
+        let st = v.style(ui.Style { font, color: .Some(rgb(GROUND)), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, (h - 18.0) * 0.5), radius: 2.0 })
+        if send is .Some(msg) { v.button_box(label, label, .Fill, .Fill, st, msg) } else {
+            v.col("word", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => v.text(label, label, st) }
+        }
+    }
+}
+
+fn plain_button(mut v: ui.View<overtone.app.Msg>, label: str, move msg: overtone.app.Msg) {
+    let font = ui.Font.aligned(14.0, FACE_HEAD, .Center)
+    let w = v.measure_text(label, font) + 28.0
+    let st = v.style(ui.Style {
+        font
+        color: .Some(rgb(INK))
+        bg: .Some(rgb(RAISED))
+        hover_bg: .Some(rgb(RULE))
+        border_w: 1.0
+        border: .Some(rgb(RULE))
+        radius: 2.0
+        pad: ui.Insets.xy(0.0, 7.0)
+    })
+    v.button_box(label, label, .Fixed { pt: w }, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+/// A heading on the left and its controls on the right.
+fn rail(mut v: ui.View<overtone.app.Msg>, key: str, title: str, body: |mut ui.View<overtone.app.Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Start }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: RAIL }, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => heading(mut v, title) }
+        v.col("body", ui.Box { gap: 6.0 }) { mut v => body(mut v) }
+    }
+}
+
+fn index_of(codes: [u8], code: Option<u8>) -> Option<u64> {
+    let .Some(c) = code else { return .None }
+    for i in 0..codes.len() { if codes[i] == c { return .Some(i) } }
+    .None
+}
+
+/// The headphones, as `overtone.figure` paints them. Drag to turn and tip them.
+fn hero(mut v: ui.View<overtone.app.Msg>) {
+    v.stack("hero", ui.Box { h: .Fixed { pt: overtone.figure.HEIGHT } }) { mut v =>
+        v.col("centre", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            if ui.ExternalSlot.new(PICTURE) is .Some(slot) {
+                v.image("picture", ui.Size { w: overtone.figure.WIDTH, h: overtone.figure.HEIGHT }, ui.ImageId.external(slot))
+                v.describe_image("Your headphones")
+                v.on_drag { ev =>
+                    match ev.kind { .Start => .Some(.Grab), .Move => .Some(.Turn { yaw: (ev.dx * 11.0).to_i64(), tilt: (ev.dy * 8.0).to_i64() }), _ => .None }
+                }
+            }
+        }
+        v.col("over", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            if ui.ExternalSlot.new(WAVE) is .Some(slot) {
+                v.image("wave", ui.Size { w: overtone.figure.WAVE_WIDTH, h: overtone.figure.HEIGHT }, ui.ImageId.external(slot))
+                v.decorative()
+            }
+        }
+    }
+}
+
+fn battery(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    let .Some(level) = s.device.battery else { return }
+    let width = v.width() - MARGIN * 2.0
+    let fill = v.spring("fill", std.num.min<f32>(level.to_f32() / 100.0, 1.0), motion.DRIFT)
+    v.col("battery", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("line", ui.Box { align: .End, gap: 10.0 }) { mut v =>
+            v.col("who", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, "name", if s.name == "" { "headphones" } else { s.name }, 15.0, FACE_HEAD, INK)
+                v.describe_heading()
+                if s.device.charging { stamp(mut v, "CHARGING", .None) }
+                else if level <= 15 { stamp(mut v, "BATTERY LOW", .None) }
+                else {
+                    let worn = match s.device.worn { .Some(true) => "connected, wearing", .Some(false) => "connected, not wearing", .None => "connected" }
+                    say(mut v, "state", worn, 13.0, FACE_TEXT, MUTED)
+                }
+            }
+            v.row("level", ui.Box { w: .Hug }) { mut v => say(mut v, "number", "${level}%", 44.0, FACE_LARGE, INK) }
+        }
+        v.canvas("gauge", ui.Size { w: width, h: 12.0 }) { mut c, _t =>
+            let edge = width * fill
+            hatch(mut c, ui.Rect.new(edge + 1.0, 0.0, width - edge - 1.0, 12.0), rgb(0x4a4a4a))
+            if edge > 4.0 { marker(mut c, ui.Rect.new(0.0, 0.0, edge, 12.0), rgb(RED)) }
+        }
+        v.decorative()
+    }
+}
+
+const STRENGTHS: [u8; 4] = [4, 3, 2, 1]
+
+fn noise(mut v: ui.View<overtone.app.Msg>, d: overtone.protocol.Device) {
+    let .Some(mode) = d.noise else { return }
+    let cancelling = mode >= 1 && mode <= 4
+    let on = if cancelling { 0u64 } else if mode == overtone.protocol.NOISE_TRANSPARENT { 1 } else { 2 }
+    rail(mut v, "noise", "NOISE") { mut v =>
+        tabs(mut v, "mode", 20.0, ["CANCEL", "LET IN", "OFF"], .Some(on)) { i =>
+            .Noise(if i == 0 { d.strength } else if i == 1 { overtone.protocol.NOISE_TRANSPARENT } else { overtone.protocol.NOISE_OFF })
+        }
+        // One height for every mode, so nothing below ever jumps.
+        v.col("detail", ui.Box { h: .Fixed { pt: 32.0 }, justify: .Center }) { mut v =>
+            if cancelling {
+                tabs(mut v, "level", 16.0, ["ADAPTIVE", "LOW", "MEDIUM", "HIGH"], index_of(STRENGTHS, .Some(mode))) { i => .Noise(STRENGTHS[i]) }
+            } else {
+                say(mut v, "help", if on == 1 { "you can hear what's around you." } else { "nothing is filtered in or out." }, 13.0, FACE_TEXT, MUTED)
+            }
+        }
+    }
+}
+
+const PRESETS: [u8; 6] = [0, 3, 2, 1, 7, 5]
+const PRESET_NAMES: [str; 7] = ["balanced", "more bass", "more treble", "voice", "instruments", "custom", "advanced"]
+const BANDS: [str; 3] = ["bass", "mid", "treble"]
+
+/// A gauge from 0 to 1 that fills from `from`. Drag or click it, or use the arrow keys, which move
+/// it by `nudge`.
+fn gauge(mut v: ui.View<overtone.app.Msg>, name: str, value: str, at: f32, from: f32, nudge: f32, send: |f32| -> overtone.app.Msg) {
+    let width = v.width() - MARGIN * 2.0 - 64.0 - 68.0
+    v.row(name, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed { pt: 64.0 } }) { mut v => say(mut v, "name", name, 13.5, FACE_TEXT, INK) }
+        v.stack("slider", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+            v.canvas("bar", ui.Size { w: width, h: 32.0 }) { mut c, _t =>
+                let start = width * from
+                let edge = width * at
+                hatch(mut c, ui.Rect.new(0.0, 10.0, width, 12.0), rgb(0x3c3c3c))
+                let size = std.f32.abs(edge - start)
+                if size > 2.0 { marker(mut c, ui.Rect.new(std.num.min<f32>(start, edge), 10.0, size, 12.0), rgb(RED)) }
+                let x = std.num.clamp<f32>(edge, 1.5, width - 1.5)
+                c.line(ui.canvas.Pt { x, y: 6.0 }, ui.canvas.Pt { x, y: 26.0 }, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(INK) })
+            }
+            v.decorative()
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), radius: 2.0 })
+            v.button_box(name, name, .Fill, .Fill, st, send(at))
+            v.describe_range(at, 0.0, 1.0, true, true)
+            v.on_drag { ev => if ev.kind is .Cancel { .None } else { .Some(send(ev.ratio_x())) } }
+            for key in [ui.KeyIn.Right, ui.KeyIn.Up] { v.on_key(key, ui.Mods {}, send(std.num.min<f32>(at + nudge, 1.0))) }
+            for key in [ui.KeyIn.Left, ui.KeyIn.Down] { v.on_key(key, ui.Mods {}, send(std.num.max<f32>(at - nudge, 0.0))) }
+        }
+        v.row("value", ui.Box { justify: .End }) { mut v => say(mut v, "value", value, 13.5, FACE_TEXT, if at == from { MUTED } else { INK }) }
+    }
+}
+
+/// A gain as words, in steps of half a dB.
+fn decibels(gain: f32) -> str {
+    let halves = std.f32.round(std.f32.abs(gain) * 2.0).to_u64()
+    if halves == 0 { return "0 dB" }
+    let sign = if gain > 0.0 { "+" } else { "-" }
+    if halves % 2 == 0 { "$sign${halves / 2} dB" } else { "$sign${halves / 2}.5 dB" }
+}
+
+fn hertz_text(hertz: f32) -> str {
+    let n = std.f32.round(hertz).to_u64()
+    if n < 1000 { return "${n} Hz" }
+    let tenths = (n + 50) / 100
+    if tenths % 10 == 0 { "${tenths / 10} kHz" } else { "${tenths / 10}.${tenths % 10} kHz" }
+}
+
+const GRAPH_H: f32 = 236.0
+/// The gain at the top and bottom edge of the graph, a little past what one band can reach.
+const GRAPH_GAIN: f32 = 8.0
+
+fn across(hertz: f32, w: f32) -> f32 { overtone.eq.place(hertz, overtone.eq.LOWEST, overtone.eq.HIGHEST) * w }
+fn height(gain: f32) -> f32 { GRAPH_H * 0.5 * (1.0 - std.num.clamp<f32>(gain / GRAPH_GAIN, -0.98, 0.98)) }
+
+fn square(mut c: ui.canvas.Ctx, x: f32, y: f32, size: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt { x: x - size * 0.5, y }, ui.canvas.Pt { x: x + size * 0.5, y }, ui.canvas.StrokeStyle { width: size, ink })
+}
+
+fn curve(mut v: ui.View<overtone.app.Msg>, key: str, all: [overtone.eq.Filter], second: bool, w: f32, st: ui.canvas.StrokeStyle) {
+    v.canvas(key, ui.Size { w, h: GRAPH_H }) { mut c, _t =>
+        let last = ui.canvas.Pt { x: 0.0, y: height(0.0) }
+        for i in 0..=106u64 {
+            let x = w * i.to_f32() / 106.0
+            let y = height(overtone.eq.response(all, second, overtone.eq.pitch(x / w, overtone.eq.LOWEST, overtone.eq.HIGHEST)))
+            let next = ui.canvas.Pt { x, y }
+            if i > 0 { c.line(last, next, st) }
+            last = next
+        }
+    }
+    v.decorative()
+}
+
+/// The curve the bands make together, with a square on it for each band. Drag a square, or use the
+/// arrow keys on the chosen one.
+fn graph(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    let w = v.width() - MARGIN * 2.0
+    let all = s.device.filters.view_of()
+    let now = all[s.band]
+    v.stack("graph", ui.Box { h: .Fixed { pt: GRAPH_H } }) { mut v =>
+        v.canvas("under", ui.Size { w, h: GRAPH_H }) { mut c, _t =>
+            let thin = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(RULE) }
+            for hertz in [100.0f32, 1000.0, 10000.0] {
+                let x = across(hertz, w)
+                c.line(ui.canvas.Pt { x, y: 0.0 }, ui.canvas.Pt { x, y: GRAPH_H }, thin)
+            }
+            for gain in [-6.0f32, 0.0, 6.0] {
+                let y = height(gain)
+                c.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: w, y }, thin)
+            }
+            let zero = height(0.0)
+            let x: f32 = 2.0
+            while x < w {
+                let y = height(overtone.eq.response(all, s.side, overtone.eq.pitch(x / w, overtone.eq.LOWEST, overtone.eq.HIGHEST)))
+                if std.f32.abs(y - zero) > 1.0 { c.line(ui.canvas.Pt { x, y: zero }, ui.canvas.Pt { x, y }, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0x4b1a26) }) }
+                x += 5.0
+            }
+        }
+        v.decorative()
+        // One canvas only takes so many lines, so each curve has its own.
+        curve(mut v, "other", all, !s.side, w, ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x5c5c5c) })
+        curve(mut v, "line", all, s.side, w, ui.canvas.StrokeStyle { width: 2.5, ink: rgb(RED) })
+        v.canvas("squares", ui.Size { w, h: GRAPH_H }) { mut c, _t =>
+            for i in 0..all.len() {
+                if all[i].second != s.side { continue }
+                let (x, y) = (across(all[i].hertz, w), height(all[i].gain))
+                square(mut c, x, y, if i == s.band { 16.0 } else { 12.0 }, rgb(GROUND))
+                square(mut c, x, y, if i == s.band { 12.0 } else { 8.0 }, rgb(if i == s.band { INK } else { RED_INK }))
+            }
+        }
+        v.decorative()
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), radius: 2.0 })
+        v.button_box("points", "Equaliser curve", .Fill, .Fill, st, .Pick(s.band))
+        v.describe_range(now.gain, -overtone.eq.GAIN, overtone.eq.GAIN, true, true)
+        v.on_drag { ev =>
+            let (x, y) = (ev.x - ev.rect.x, ev.y - ev.rect.y)
+            match ev.kind {
+                .Start => {
+                    let best = s.band
+                    let near: f32 = 1000000.0
+                    for i in 0..all.len() {
+                        if all[i].second != s.side { continue }
+                        let (dx, dy) = (across(all[i].hertz, w) - x, height(all[i].gain) - y)
+                        if dx * dx + dy * dy < near { near = dx * dx + dy * dy; best = i }
+                    }
+                    .Some(.Pick(best))
+                }
+                .Move => .Some(.Place {
+                    hertz: overtone.eq.pitch(std.num.clamp<f32>(x / w, 0.0, 1.0), overtone.eq.LOWEST, overtone.eq.HIGHEST)
+                    gain: (1.0 - y / (GRAPH_H * 0.5)) * GRAPH_GAIN
+                })
+                _ => .None
+            }
+        }
+        v.on_key(.Up, ui.Mods {}, .Gain(now.gain + 0.5))
+        v.on_key(.Down, ui.Mods {}, .Gain(now.gain - 0.5))
+        v.on_key(.Right, ui.Mods {}, .Hertz(now.hertz * 1.06))
+        v.on_key(.Left, ui.Mods {}, .Hertz(now.hertz / 1.06))
+    }
+    v.stack("pitches", ui.Box { h: .Fixed { pt: 18.0 } }) { mut v =>
+        for mark in [(20.0f32, "20 Hz"), (100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] {
+            v.col(mark.1, ui.Box { pad: ui.Insets { left: across(mark.0, w), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => say(mut v, "at", mark.1, 12.0, FACE_TEXT, MUTED) }
+        }
+    }
+}
+
+const NUMBERS: [str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"]
+
+/// The whole window while the advanced profile is being edited.
+fn tuner(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    let all = s.device.filters.view_of()
+    if s.band >= all.len() { return }
+    let now = all[s.band]
+    let (low, high) = overtone.eq.limits(all, s.band)
+    v.row("top", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        say(mut v, "title", "ADVANCED EQ", 20.0, FACE_HEAD, INK)
+        v.describe_heading()
+        v.space()
+        stamp(mut v, "DONE", .Some(.Tune(false)))
+    }
+    if overtone.eq.flexible(all) {
+        tabs(mut v, "set", 22.0, ["MAIN DRIVER", "SECOND DRIVER"], .Some(if s.side { 1 } else { 0 })) { i => .Side(i == 1) }
+    }
+    v.col("picture", ui.Box { gap: 6.0 }) { mut v => graph(mut v, s) }
+    let first: u64 = 0
+    for f in all { if s.side && !f.second { first += 1 } }
+    let n = overtone.eq.count(all, s.side)
+    rail(mut v, "band", "BAND") { mut v =>
+        tabs(mut v, "number", 20.0, NUMBERS[0..n], .Some(s.band - first)) { i => .Pick(first + i) }
+    }
+    v.col("shape", ui.Box {}) { mut v =>
+        gauge(mut v, "gain", decibels(now.gain), 0.5 + now.gain / (overtone.eq.GAIN * 2.0), 0.5, 0.5 / (overtone.eq.GAIN * 2.0)) { at => .Gain((at - 0.5) * overtone.eq.GAIN * 2.0) }
+        gauge(mut v, "pitch", hertz_text(now.hertz), overtone.eq.place(now.hertz, low, high), 0.0, 0.01) { at => .Hertz(overtone.eq.pitch(at, low, high)) }
+        let tenths = std.f32.round(now.q * 10.0).to_u64()
+        gauge(mut v, "q", "${tenths / 10}.${tenths % 10}", overtone.eq.place(now.q, 0.1, 10.0), 0.0, 0.025) { at => .Width(overtone.eq.pitch(at, 0.1, 10.0)) }
+    }
+    v.row("edit", ui.Box { gap: 10.0 }) { mut v =>
+        if overtone.eq.can_add(all, s.side) { plain_button(mut v, "ADD A BAND", .AddBand) }
+        if overtone.eq.can_drop(all, s.side) { plain_button(mut v, "REMOVE BAND ${s.band - first + 1}", .DropBand) }
+        if s.device.filters != s.before { plain_button(mut v, "UNDO ALL", .Undo) }
+    }
+    passage(mut v, "note", "drag the squares, or use the arrow keys. changes are saved on your headphones as you make them. a low q is wide, a high q is narrow.")
+}
+
+fn equaliser(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    let d = s.device
+    let at = if d.advanced { Option<u64>.Some(6) } else { index_of(PRESETS, d.eq) }
+    choice(mut v, "preset", PRESET_NAMES, at) { i => if i == 6 { .Advanced } else { .Eq(PRESETS[i]) } }
+    if d.advanced {
+        v.row("tune", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+            v.space()
+            if !d.filters.is_empty() { plain_button(mut v, "EDIT", .Tune(true)) }
+        }
+    } else if d.eq == .Some(overtone.protocol.EQ_CUSTOM) {
+        v.col("bands", ui.Box {}) { mut v =>
+            for slot in 0..3u64 {
+                let gain = d.bands[slot].to_f32()
+                gauge(mut v, BANDS[slot], decibels(gain), 0.5 + gain / 12.0, 0.5, 1.0 / 12.0) { at => .Band { slot, gain: std.f32.round((at - 0.5) * 12.0).to_i64() } }
+            }
+        }
+    }
+    rule(mut v, "rule")
+    switch(mut v, "music", "follow the music", "the wave moves with what is playing", .Some(s.music)) { on => .Music(on) }
+    if s.music && !s.ear.heard {
+        passage(mut v, "quiet", "nothing heard yet. if music is playing, allow Overtone under Privacy & Security, Screen & System Audio Recording.")
+    }
+}
+
+fn spatial(mut v: ui.View<overtone.app.Msg>, d: overtone.protocol.Device) {
+    let mode = d.spatial ?? 0
+    tabs(mut v, "mode", 20.0, ["OFF", "FIXED", "HEAD TRACKING"], .Some(mode.to_u64())) { i => .Spatial(i.to_u8()) }
+    say(mut v, "help", match mode {
+        0 => "plain stereo."
+        1 => "sound stays around you as you move."
+        _ => "sound stays in place when you turn your head."
+    }, 13.0, FACE_TEXT, MUTED)
+}
+
+const ACTIONS: [u8; 8] = [0x16, 0x0B, 0x1B, 0x22, 0x1D, 0x20, 0x1F, 0x01]
+const ACTION_NAMES: [str; 8] = ["noise control", "assistant", "spatial audio", "next eq", "mute mic", "switch audio app", "news", "do nothing"]
+
+fn button_name(b: overtone.protocol.Button) -> Option<str> {
+    if b.control == 0x01 && b.gesture == 7 { return .Some("hold the roller") }
+    if b.control == 0x0A && b.gesture == 1 { return .Some("press the button") }
+    if b.control == 0x0A && b.gesture == 7 { return .Some("hold the button") }
+    .None
+}
+
+fn rule(mut v: ui.View<overtone.app.Msg>, key: str) {
+    let line = v.style(ui.Style { bg: .Some(rgb(RULE)) })
+    v.rect(key, ui.Box { style: line, h: .Fixed { pt: 1.0 } })
+    v.decorative()
+}
+
+/// One line per control with what it does now; pressing a line opens its choices.
+fn buttons(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    for i in 0..s.device.buttons.len() {
+        let b = s.device.buttons[i]
+        let .Some(name) = button_name(b) else { continue }
+        // 0x14 to 0x16 and 0x0A are noise control cycling through different sets of modes.
+        let action: u8 = if b.action == 0x0A || b.action == 0x14 || b.action == 0x15 { 0x16 } else { b.action }
+        let open = s.editing == .Some(i)
+        v.col(name, ui.Box { gap: 8.0 }) { mut v =>
+            v.row("line", ui.Box { h: .Fixed { pt: 32.0 }, gap: 12.0, align: .Center }) { mut v =>
+                v.on_click(.Edit(i))
+                v.describe(if open { ui.EXPANDED } else { 0 }, "")
+                say(mut v, "name", name, 13.5, FACE_TEXT, INK)
+                v.space()
+                v.row("now", ui.Box { w: .Hug }) { mut v =>
+                    say(mut v, "now", if index_of(ACTIONS, .Some(action)) is .Some(n) { ACTION_NAMES[n] } else { "something else" }, 13.5, FACE_TEXT, if open { MUTED } else { RED_INK })
+                }
+            }
+            if open {
+                let roller = b.control == 0x01
+                let codes: Vec<u8> = if roller { [0x16, 0x01] } else { [c for c in ACTIONS] }
+                let names: Vec<str> = if roller { ["noise control", "do nothing"] } else { [n.clone() for n in ACTION_NAMES] }
+                choice(mut v, "action", names.view_of(), index_of(codes.view_of(), .Some(action))) { n =>
+                    .Assign(overtone.protocol.Button { action: codes[n], ..b })
+                }
+            }
+            rule(mut v, "rule")
+        }
+    }
+}
+
+fn switch(mut v: ui.View<overtone.app.Msg>, key: str, caption: str, help: str, on: Option<bool>, send: |bool| -> overtone.app.Msg) {
+    let .Some(now) = on else { return }
+    v.row(key, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.on_click(send(!now))
+        v.describe_switch(now)
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            say(mut v, "caption", caption, 13.5, FACE_TEXT, INK)
+            say(mut v, "help", help, 13.0, FACE_TEXT, MUTED)
+        }
+        v.row("state", ui.Box { w: .Hug }) { mut v => say(mut v, "word", if now { "ON" } else { "OFF" }, 14.0, FACE_HEAD, if now { INK } else { MUTED }) }
+        let k = v.spring("thumb", if now { 1.0 } else { 0.0 }, motion.SNAP)
+        v.canvas("track", ui.Size { w: 48.0, h: 20.0 }) { mut c, _t =>
+            hatch(mut c, ui.Rect.new(0.0, 2.0, 48.0, 16.0), rgb(0x4a4a4a))
+            if k > 0.02 { marker(mut c, ui.Rect.new(0.0, 2.0, 24.0 * k + 20.0, 16.0), rgb(RED)) }
+            c.line(ui.canvas.Pt { x: 3.0 + 42.0 * k, y: 0.0 }, ui.canvas.Pt { x: 3.0 + 42.0 * k, y: 20.0 }, ui.canvas.StrokeStyle { width: 5.0, ink: rgb(INK) })
+        }
+        v.decorative()
+    }
+}
+
+fn behaviour(mut v: ui.View<overtone.app.Msg>, d: overtone.protocol.Device) {
+    switch(mut v, "wear", "wear detection", "pauses when you take them off", d.wear) { on => .Wear(on) }
+    switch(mut v, "lag", "low lag", "keeps games and video in step", d.low_lag) { on => .LowLag(on) }
+    if d.firmware != "" { say(mut v, "firmware", "firmware ${d.firmware}", 13.0, FACE_TEXT, MUTED) }
+}
+
+/// The devices the headphones know, and which of them they are connected to.
+fn devices(mut v: ui.View<overtone.app.Msg>, s: overtone.app.State) {
+    switch(mut v, "dual", "two devices", "stays connected to both at once", s.device.dual) { on => .Dual(on) }
+    rule(mut v, "rule")
+    if s.device.dual != .Some(true) {
+        passage(mut v, "help", "switch this on to see your devices and connect to two of them.")
+        return
+    }
+    let connected: u64 = 0
+    for i in 0..s.device.peers.len() { if s.device.peers[i].on { connected += 1 } }
+    if s.device.peers.is_empty() { say(mut v, "wait", "reading the list from your headphones.", 13.0, FACE_TEXT, MUTED) }
+    for i in 0..s.device.peers.len() {
+        let on = s.device.peers[i].on
+        let here = s.device.peers[i].here
+        let busy = s.joining == .Some(s.device.peers[i].id)
+        let missed = s.missed == .Some(s.device.peers[i].id)
+        v.row_ix(i, ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("who", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, "name", s.device.peers[i].name, 13.5, FACE_TEXT, INK)
+                say(mut v, "state", if here { "this Mac" }
+                    else if busy { if on { "disconnecting" } else { "connecting" } }
+                    else if missed { if on { "still connected" } else { "no answer. is its Bluetooth on?" } }
+                    else if on { "connected" } else { "not connected" }, 13.0, FACE_TEXT, if missed { RED_INK } else { MUTED })
+            }
+            if !here && s.joining is .None && (on || connected < 2) {
+                v.row("act", ui.Box { w: .Hug }) { mut v => plain_button(mut v, if on { "DISCONNECT" } else { "CONNECT" }, .Join(i)) }
+            }
+        }
+    }
+    if connected >= 2 && s.device.peers.len() > 2 { passage(mut v, "full", "two is the limit. disconnect one to connect another.") }
+}
+
+fn find(mut v: ui.View<overtone.app.Msg>, ring: overtone.app.Ring) {
+    match ring {
+        .Quiet => {
+            say(mut v, "help", "plays a loud sound from your headphones.", 13.0, FACE_TEXT, MUTED)
+            plain_button(mut v, "PLAY A SOUND", .Find(.Confirm))
+        }
+        .Confirm => {
+            say(mut v, "warn", "it will be loud. take them off first.", 13.0, FACE_TEXT, RED_INK)
+            v.row("answer", ui.Box { gap: 10.0 }) { mut v =>
+                stamp(mut v, "PLAY IT NOW", .Some(.Find(.Ringing)))
+                plain_button(mut v, "CANCEL", .Find(.Quiet))
+            }
+        }
+        .Ringing => {
+            say(mut v, "help", "playing now.", 13.0, FACE_TEXT, INK)
+            stamp(mut v, "STOP THE SOUND", .Some(.Find(.Quiet)))
+        }
+    }
+}
+
+fn page_name(p: overtone.app.Page) -> str {
+    match p { .Equaliser => "SOUND", .Spatial => "SPATIAL", .Buttons => "BUTTONS", .Devices => "DEVICES", .Behaviour => "SYSTEM", .Find => "FIND" }
+}
+
+/// The pages this device answered questions about.
+fn pages(d: overtone.protocol.Device) -> Vec<overtone.app.Page> {
+    let out: Vec<overtone.app.Page> = []
+    if d.eq is .Some(_) { out.push(.Equaliser) }
+    if d.spatial is .Some(_) { out.push(.Spatial) }
+    if !d.buttons.is_empty() { out.push(.Buttons) }
+    if d.dual is .Some(_) { out.push(.Devices) }
+    if !(d.wear is .None && d.low_lag is .None) { out.push(.Behaviour) }
+    out.push(.Find)
+    out
+}
+
+fn waiting(mut v: ui.View<overtone.app.Msg>, link: overtone.link.Link) {
+    let (title, help) = match link {
+        .BluetoothOff => ("BLUETOOTH IS OFF", "turn it on in Control Centre and your headphones will show up here.")
+        .Denied => ("NO BLUETOOTH ACCESS", "allow Overtone in System Settings, under Privacy & Security, then Bluetooth.")
+        .Connecting | .Ready => ("CONNECTING", "reading settings from your headphones.")
+        .Searching => ("LOOKING FOR YOUR HEADPHONES", "switch them on and connect them to this Mac. if macOS asks, allow Bluetooth.")
+    }
+    v.col("waiting", ui.Box { gap: 10.0 }) { mut v =>
+        say(mut v, "title", title, 20.0, FACE_HEAD, INK)
+        v.describe_heading()
+        passage(mut v, "help", help)
+    }
+}
+
+pub fn draw(s: overtone.app.State, mut v: ui.View<overtone.app.Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(GROUND)) })
+    let ready = s.link is .Ready
+    v.scroll("root", ui.Box { h: .Fill, style: ground, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 28.0 } }) { mut v =>
+        if ready && s.tuning {
+            v.col("tuner", ui.Box { gap: 18.0, pad: ui.Insets { left: MARGIN, top: 18.0, right: MARGIN, bottom: 0.0 } }) { mut v => tuner(mut v, s) }
+            return
+        }
+        hero(mut v)
+        v.col("main", ui.Box { gap: 24.0, pad: ui.Insets { left: MARGIN, top: 10.0, right: MARGIN, bottom: 0.0 } }) { mut v =>
+            if !ready {
+                waiting(mut v, s.link)
+                return
+            }
+            battery(mut v, s)
+            noise(mut v, s.device)
+            let have = pages(s.device)
+            let at: Option<u64> = .None
+            for i in 0..have.len() { if have[i] == s.page { at = .Some(i) } }
+            let names: Vec<str> = [page_name(p) for p in have.view_of()]
+            v.col("more", ui.Box { gap: 14.0 }) { mut v =>
+                rule(mut v, "rule")
+                tabs(mut v, "tabs", 22.0, names.view_of(), at) { i => .Open(have[i]) }
+                v.col(page_name(s.page), ui.Box { gap: 14.0 }) { mut v =>
+                    match s.page {
+                        .Equaliser => if s.device.eq is .Some(_) { equaliser(mut v, s) }
+                        .Spatial => spatial(mut v, s.device)
+                        .Buttons => buttons(mut v, s)
+                        .Devices => devices(mut v, s)
+                        .Behaviour => behaviour(mut v, s.device)
+                        .Find => find(mut v, s.ring)
+                    }
+                }
+            }
+        }
+    }
+}
